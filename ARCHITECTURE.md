@@ -185,7 +185,7 @@ Configuration is managed in `Configuration.cpp`. Values come from two sources, w
 
 1. **Environment variables** (`EnvironmentVariables.h`): sampling period (default 20ms), threads to sample (default 5 for walltime, 64 for CPU), upload period (default 60s), service metadata, API key, agent URL, etc.
 
-2. **`SetupProfiler(const ProfilerConfig*)`** (`dd-win-prof.cpp`): Callers pass a `ProfilerConfig` struct; `Configuration::Create()` builds and validates a candidate from its fields. Only a valid candidate replaces the shared `Configuration` instance, so a failed call keeps the previous settings.
+2. **`SetupProfiler(const ProfilerConfig*)`** (`dd-win-prof.cpp`): `Configuration::Create()` builds and validates a candidate from defaults and the current environment (unless `noEnvVars` is true), then applies the supplied overrides. Only a valid candidate replaces the committed configuration; a failed call keeps the previous settings. Omitted fields do not retain previous API overrides after a successful setup. `StopProfiler()` preserves configuration for a later `StartProfiler()` without another setup.
 
 **Compatibility**: The lifecycle and SDK-private callback APIs use C linkage. `ProfilingData.struct_size` supports append-only extension, and `DD_WIN_PROF_CALL` makes the callback calling convention explicit. Seven zero-filled reserved bytes make the one-byte `is_last` tail occupy a full 64-bit unit; future fields are appended after that array so they increase `struct_size` instead of consuming implicit tail padding.
 
