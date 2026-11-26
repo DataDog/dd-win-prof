@@ -235,11 +235,13 @@ class FakeComponentFactory final : public ISessionComponentFactory {
   }
 
   std::unique_ptr<IUiHangDetector> CreateUiHangDetector(
+      uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
       IRumViewContextProvider* pRumViewContextProvider
   ) override {
     events.push_back("CreateDetector");
+    detectorSessionId = sessionId;
     detectorProbeMessageId = hangProbeMessageId;
     detectorRumViewContextProvider = pRumViewContextProvider;
     return std::make_unique<FakeDetector>(events, faults.monitorWindow, pHangProvider);
@@ -259,6 +261,7 @@ class FakeComponentFactory final : public ISessionComponentFactory {
   ThreadList* samplerThreadList = nullptr;
   IRumViewContextProvider* samplerRumViewContextProvider = nullptr;
   IViewVitalsAccumulator* samplerViewVitalsAccumulator = nullptr;
+  uint64_t detectorSessionId = 0;
   UINT detectorProbeMessageId = 0;
   IRumViewContextProvider* detectorRumViewContextProvider = nullptr;
 };
@@ -764,6 +767,7 @@ TEST_F(ProfilingSessionTests, MonitorWindowHangsForwardsProbeAndRumContext) {
 
   ASSERT_TRUE(session->MonitorWindowHangs(_fakeWindow, kFakeProbeMessageId));
   EXPECT_EQ(_factory.events, (Events{"CreateDetector", "detector.MonitorWindowHangs"}));
+  EXPECT_EQ(_factory.detectorSessionId, _lastSessionId);
   EXPECT_EQ(_factory.detectorProbeMessageId, kFakeProbeMessageId);
   EXPECT_EQ(_factory.detectorRumViewContextProvider, &_rumViewContext);
 }

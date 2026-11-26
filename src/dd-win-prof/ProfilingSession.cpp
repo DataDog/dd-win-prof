@@ -86,12 +86,13 @@ class DefaultComponentFactory final : public ISessionComponentFactory {
 
   // the hook is thread-specific, so no DLL hMod
   std::unique_ptr<IUiHangDetector> CreateUiHangDetector(
+      uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
       IRumViewContextProvider* pRumViewContextProvider
   ) override {
     return std::make_unique<UiHangDetector>(
-        hangProbeMessageId, pHangProvider, pRumViewContextProvider
+        sessionId, hangProbeMessageId, pHangProvider, pRumViewContextProvider
     );
   }
 };
@@ -213,7 +214,7 @@ bool ProfilingSession::MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId) {
   }
 
   auto pUiHangDetector = _factory.CreateUiHangDetector(
-      hangProbeMessageId, _pUiHangProvider.get(), _services.rumViewContextProvider
+      _id, hangProbeMessageId, _pUiHangProvider.get(), _services.rumViewContextProvider
   );
   if (!pUiHangDetector->MonitorWindowHangs(hWnd, _services.threadList)) {
     return false;

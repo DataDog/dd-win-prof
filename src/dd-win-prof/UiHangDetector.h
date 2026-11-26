@@ -60,17 +60,22 @@ class IUiHangDetector {
 };
 
 // Detects hangs of a window by posting probe messages from a watchdog thread and
-// observing them from a message hook on the window's thread.
+// observing them from a message hook on the window's thread. Each probe carries the
+// profiling session ID, so a probe left queued by a previous session on the same
+// window is ignored. Within a session, the next probe is posted only once the previous
+// one has been removed from the queue, so no older probe can acknowledge it.
 //
 // _instance is set once activation has fully succeeded, so a hook notification never
 // reaches a partially initialized detector. Stop() stops the watchdog and removes the
 // hook, then clears _instance under _instanceMutex, which waits for a notification
-// being processed. Only one detector is active at a time, and MonitorWindowHangs() and
-// Stop() calls must not overlap, on any detector. Stop() is idempotent and a stopped
-// detector cannot monitor again.
+// being processed. A hang still active then gets no end sample, but the thread's hang
+// marker is cleared. Only one detector is active at a time, and MonitorWindowHangs()
+// and Stop() calls must not overlap, on any detector. Stop() is idempotent and a
+// stopped detector cannot monitor again.
 class UiHangDetector : public IUiHangDetector {
  public:
   UiHangDetector(
+      uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
       IRumViewContextProvider* pRumViewContextProvider
@@ -82,8 +87,10 @@ class UiHangDetector : public IUiHangDetector {
 
  private:
   friend class UiHangDetectorLifetimeTests;
+  friend class UiHangDetectorSessionTests;
 
   UiHangDetector(
+      uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
       IRumViewContextProvider* pRumViewContextProvider,
@@ -123,6 +130,7 @@ class UiHangDetector : public IUiHangDetector {
   static std::mutex _instanceMutex;
 
   IUiHangDetectorRuntime& _runtime;
+  const uint64_t _sessionId;
   UINT _hangProbeMessageId;
   HWND _hWnd;
   UiHangProvider* _pHangProvider = nullptr;

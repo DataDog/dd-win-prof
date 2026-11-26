@@ -49,6 +49,7 @@ class ISessionComponentFactory {
       IViewVitalsAccumulator* pViewVitalsAccumulator
   ) = 0;
   virtual std::unique_ptr<IUiHangDetector> CreateUiHangDetector(
+      uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
       IRumViewContextProvider* pRumViewContextProvider
