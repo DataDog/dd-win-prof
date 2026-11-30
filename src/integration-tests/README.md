@@ -99,7 +99,9 @@ next session starts while the UI thread is still blocked, with the previous
 session's probe still queued. `validate_restart_soak.py` checks that the hang
 active at Stop gets no end sample, that the stale probe does not end the next
 session's hang, and that the next session emits wait samples before its first
-hang (no hang marker carried over). After warm-up, the thread count, handle count
+hang (no hang marker carried over). A session whose hang active at Stop got no
+start sample is tolerated and counted in the output
+([PROF-16968](https://datadoghq.atlassian.net/browse/PROF-16968)). After warm-up, the thread count, handle count
 and private memory measured after each Stop must show no sustained growth: the
 lowest value of the last quarter of sessions may exceed the lowest value of the
 first quarter by at most 4 threads, 16 handles and 1 MB. A failure names the
@@ -119,7 +121,7 @@ pwsh .\test_restart_soak.ps1 -Sessions 1000 -Config Release   # about 20 minutes
 | `-KeepArtifacts` | *(off)* | Keep artifacts even on success (kept automatically on failure) |
 
 `soak.csv` has one row per session: Stop duration, threads, handles and private
-bytes after Stop, and the times used by the stale-probe check.
+bytes after Stop, and the times used by the stale-probe and end-sample checks.
 
 ### Send test (API key required)
 

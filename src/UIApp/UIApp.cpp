@@ -478,8 +478,8 @@ bool StartSoakSession(HWND hwnd, UINT session) {
 // and detects the ongoing hang. When the block is released, the UI thread removes the
 // stale probe, sleeps, then removes the new session's probe: only that last one may
 // end the hang. After each Stop, one report row records the Stop duration, the
-// process resources, and when the block preceding this session was released and the
-// Sleep hang ended (0 for the first session).
+// process resources, when the block preceding this session was released and the
+// Sleep hang ended (0 for the first session), and when this session's block began.
 DWORD WINAPI SoakProc(LPVOID param) {
   HWND hwnd = static_cast<HWND>(param);
 
@@ -490,7 +490,8 @@ DWORD WINAPI SoakProc(LPVOID param) {
     return 0;
   }
   std::fprintf(
-      report, "session,stop_ms,threads,handles,private_bytes,release_ns,sleep_end_ns\n"
+      report,
+      "session,stop_ms,threads,handles,private_bytes,release_ns,sleep_end_ns,block_ns\n"
   );
 
   ::Sleep(kWarmupMs);
@@ -503,6 +504,7 @@ DWORD WINAPI SoakProc(LPVOID param) {
   long long sleepEndNs = 0;
   for (UINT session = 1; (g_exitCode == 0) && (session <= g_soakSessions); ++session) {
     ::ResetEvent(g_soakEvent);
+    const long long blockNs = NowNs();
     ::PostMessageW(hwnd, WM_APP_SOAK_BLOCK, 0, 0);
     ::Sleep(kSoakStepMs);
 
@@ -520,14 +522,15 @@ DWORD WINAPI SoakProc(LPVOID param) {
     }
     std::fprintf(
         report,
-        "%u,%lld,%lu,%lu,%zu,%lld,%lld\n",
+        "%u,%lld,%lu,%lu,%zu,%lld,%lld,%lld\n",
         session,
         static_cast<long long>(stopMs),
         resources.threads,
         resources.handles,
         resources.privateBytes,
         releaseNs,
-        sleepEndNs
+        sleepEndNs,
+        blockNs
     );
     std::fflush(report);
 

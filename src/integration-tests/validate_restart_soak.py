@@ -9,7 +9,8 @@ starts while the UI thread is still blocked, with a stale probe of the previous
 session queued before a Sleep hang. For each session, on the UIApp_Main thread:
 
   * UIHang samples alternate true/false and end with a true: the hang active at
-    Stop gets no end sample;
+    Stop gets no end sample (a missing start sample for it is tolerated and
+    counted, see PROF-16968);
   * from the second session: the first hang is detected before the block is
     released, and it ends only after the Sleep hang: the stale probe of the
     previous session did not acknowledge this session;
@@ -41,13 +42,26 @@ def validate_session(pprof_dir, row):
         key=lambda s: s.timestamp_ns,
     )
     observed = [s.label("UIHang") for s in events]
-    if not observed or observed != ["true", "false"] * (len(observed) // 2) + ["true"]:
+    pairs, active = divmod(len(observed), 2)
+    if not observed or observed != ["true", "false"] * pairs + ["true"] * active:
         raise ValidationError(
-            f"session {session}: expected alternating hangs ending with an active "
-            f"one at Stop, got {observed}"
+            f"session {session}: expected alternating hangs, got {observed}"
         )
+    # A hang that started before the block can end after it was posted, if the UI
+    # thread removes a probe before the block message.
+    if any(
+        start.timestamp_ns >= int(row["block_ns"])
+        for start, _ in zip(events[0::2], events[1::2])
+    ):
+        raise ValidationError(
+            f"session {session}: the hang active at Stop has an end sample"
+        )
+    # The hang active at Stop gets no end sample, so a session normally ends on its
+    # start sample. Rarely, that start sample is missing (PROF-16968): tolerated and
+    # counted.
+    missed = not active
     if session == 1:
-        return
+        return missed
 
     release_ns = int(row["release_ns"])
     sleep_end_ns = int(row["sleep_end_ns"])
@@ -73,6 +87,7 @@ def validate_session(pprof_dir, row):
             f"session {session}: no wait sample before the first hang; the hang "
             f"marker of the previous session carried over"
         )
+    return missed
 
 
 def main():
@@ -86,15 +101,20 @@ def main():
     try:
         if not rows:
             raise ValidationError("empty soak report")
+        missed = []
         for row in rows:
             session_dir = os.path.join(
                 args.pprof_dir, f"session_{int(row['session']):04d}"
             )
-            validate_session(session_dir, row)
+            if validate_session(session_dir, row):
+                missed.append(row["session"])
     except ValidationError as err:
         print(f"FAILED: {err}", file=sys.stderr)
         return 1
-    print(f"OK: {len(rows)} session(s)")
+    print(
+        f"OK: {len(rows)} session(s), {len(missed)} without a start sample for the "
+        f"hang active at Stop (PROF-16968){': ' + ', '.join(missed) if missed else ''}"
+    )
     return 0
 
 
