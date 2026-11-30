@@ -5,11 +5,13 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <initializer_list>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -20,6 +22,7 @@
 #include "../dd-win-prof/ProfilingSession.h"
 #include "../dd-win-prof/RumContext.h"
 #include "../dd-win-prof/SamplesCollector.h"
+#include "../dd-win-prof/ScopedHandle.h"
 #include "../dd-win-prof/StackSamplerLoop.h"
 #include "../dd-win-prof/ThreadList.h"
 #include "../dd-win-prof/UiHangDetector.h"
@@ -235,11 +238,13 @@ class FakeComponentFactory final : public ISessionComponentFactory {
   }
 
   std::unique_ptr<IUiHangDetector> CreateUiHangDetector(
+      uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
       IRumViewContextProvider* pRumViewContextProvider
   ) override {
     events.push_back("CreateDetector");
+    detectorSessionId = sessionId;
     detectorProbeMessageId = hangProbeMessageId;
     detectorRumViewContextProvider = pRumViewContextProvider;
     return std::make_unique<FakeDetector>(events, faults.monitorWindow, pHangProvider);
@@ -259,6 +264,7 @@ class FakeComponentFactory final : public ISessionComponentFactory {
   ThreadList* samplerThreadList = nullptr;
   IRumViewContextProvider* samplerRumViewContextProvider = nullptr;
   IViewVitalsAccumulator* samplerViewVitalsAccumulator = nullptr;
+  uint64_t detectorSessionId = 0;
   UINT detectorProbeMessageId = 0;
   IRumViewContextProvider* detectorRumViewContextProvider = nullptr;
 };
@@ -312,6 +318,113 @@ class ScopedEnvironmentVariable {
   const char* _name;
   std::optional<std::string> _previous;
 };
+
+// Owns a message-only window on a monitored thread that stays blocked in a wait, so
+// both wall-time wait sampling and UI hang detection observe a hung UI thread.
+class HungWindowThread {
+ public:
+  explicit HungWindowThread(ThreadList& threadList)
+      : _ready(::CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+        _release(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
+    if (!_ready.IsValid() || !_release.IsValid()) {
+      return;
+    }
+    _thread = std::thread([this, &threadList] {
+      HANDLE hThread = nullptr;
+      if (::DuplicateHandle(
+              ::GetCurrentProcess(),
+              ::GetCurrentThread(),
+              ::GetCurrentProcess(),
+              &hThread,
+              THREAD_ALL_ACCESS,
+              FALSE,
+              0
+          )) {
+        _threadId = ::GetCurrentThreadId();
+        threadList.AddThread(_threadId, hThread);
+        _hWnd = ::CreateWindowExW(
+            0,
+            L"STATIC",
+            nullptr,
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            nullptr,
+            nullptr,
+            nullptr
+        );
+      }
+      ::SetEvent(_ready);
+      if (_hWnd != nullptr) {
+        ::WaitForSingleObject(_release, INFINITE);
+        ::DestroyWindow(_hWnd);
+      }
+    });
+    ::WaitForSingleObject(_ready, INFINITE);
+  }
+
+  ~HungWindowThread() {
+    if (_release.IsValid()) {
+      ::SetEvent(_release);
+    }
+    if (_thread.joinable()) {
+      _thread.join();
+    }
+  }
+
+  HWND Window() const { return _hWnd; }
+  DWORD ThreadId() const { return _threadId; }
+
+ private:
+  ScopedHandle _ready;
+  ScopedHandle _release;
+  HWND _hWnd = nullptr;
+  DWORD _threadId = 0;
+  std::thread _thread;
+};
+
+class ActiveRumView final : public IRumViewContextProvider {
+ public:
+  bool GetCurrentViewContext(RumViewContext& context) const override {
+    context = {"view-id", "view-name"};
+    return true;
+  }
+};
+
+class RecordedViewVitals final : public IViewVitalsAccumulator {
+ public:
+  bool AccumulateViewVitals(ViewVitalKind kind, int64_t valueNs) override {
+    if (kind == ViewVitalKind::WaitTime) {
+      if (valueNs > 0) {
+        ++positiveWaitSamples;
+      } else if (valueNs < 0) {
+        ++negativeWaitSamples;
+      } else {
+        ++zeroWaitSamples;
+      }
+    }
+    return true;
+  }
+
+  std::atomic<size_t> positiveWaitSamples = 0;
+  std::atomic<size_t> negativeWaitSamples = 0;
+  std::atomic<size_t> zeroWaitSamples = 0;
+};
+
+template <typename Predicate>
+bool WaitUntil(Predicate predicate) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!predicate()) {
+    if (std::chrono::steady_clock::now() > deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
 }  // namespace
 
 class ProfilingSessionTests : public ::testing::Test {
@@ -490,6 +603,48 @@ TEST_F(ProfilingSessionTests, RealComponentsOfSequentialSessionsShareOnlyProcess
 
   EXPECT_EQ(second.finalCallbacks, 1);
   EXPECT_EQ(first.callbacks, 0);
+}
+
+TEST_F(
+    ProfilingSessionTests, RealComponentsStopDuringActiveHangKeepsWaitVitalsNonNegative
+) {
+  _configuration.SetCpuWallTimeSamplingPeriod(std::chrono::milliseconds(1));
+  HungWindowThread hungWindow(_threadList);
+  ASSERT_NE(hungWindow.Window(), nullptr);
+  auto pUiThread = _threadList.GetThread(hungWindow.ThreadId());
+  ASSERT_NE(pUiThread, nullptr);
+
+  ActiveRumView rumView;
+  RecordedViewVitals vitals;
+  Recorder recorder;
+  auto session = std::make_unique<ProfilingSession>(
+      ++_lastSessionId,
+      _configuration,
+      RecordCallback,
+      &recorder,
+      ProfilingSession::ProcessServices{&_threadList, &rumView, &_rumRecords, &vitals}
+  );
+
+  ASSERT_TRUE(session->Start());
+  ASSERT_TRUE(WaitUntil([&] { return vitals.positiveWaitSamples.load() > 0; }));
+  ASSERT_TRUE(session->MonitorWindowHangs(hungWindow.Window(), ProbeMessageId()));
+  ASSERT_TRUE(WaitUntil([&] { return pUiThread->IsHangDetected(); }));
+
+  const size_t suppressedBefore = vitals.zeroWaitSamples.load();
+  ASSERT_TRUE(WaitUntil([&] {
+    return vitals.zeroWaitSamples.load() > suppressedBefore;
+  }));
+
+  session->Stop();
+
+  EXPECT_EQ(vitals.negativeWaitSamples.load(), 0u);
+  EXPECT_FALSE(pUiThread->IsHangDetected());
+  EXPECT_GT(
+      pUiThread->SetLastWaitSampleTimestamp(std::chrono::nanoseconds::zero()),
+      std::chrono::nanoseconds::zero()
+  );
+  EXPECT_EQ(recorder.callbacks, 1);
+  EXPECT_EQ(recorder.finalCallbacks, 1);
 }
 
 // Start
@@ -684,10 +839,10 @@ TEST_F(ProfilingSessionTests, StopReleasesInReverseOrderAfterFinalExport) {
   session->Stop();
   EXPECT_FALSE(session->IsRunning());
   const Events stopped = {
-      "detector.Stop",
-      "~detector",
       "sampler.Stop",
       "~sampler",
+      "detector.Stop",
+      "~detector",
       "collector.Stop(shutdownOngoing=0)",
       "~collector",
       "exporter.Cleanup(skipExporterCleanup=0)",
@@ -703,6 +858,7 @@ TEST_F(ProfilingSessionTests, StopReleasesInReverseOrderAfterFinalExport) {
 TEST_F(ProfilingSessionTests, ShutdownStopSignalsCollectorFirst) {
   auto session = CreateFakeSession();
   ASSERT_TRUE(session->Start());
+  ASSERT_TRUE(session->MonitorWindowHangs(_fakeWindow, kFakeProbeMessageId));
   _factory.events.clear();
 
   session->Stop(true);
@@ -711,7 +867,9 @@ TEST_F(ProfilingSessionTests, ShutdownStopSignalsCollectorFirst) {
       Join(
           {{"collector.SignalShutdown"},
            kReleasedSampler,
-           {"collector.Stop(shutdownOngoing=1)",
+           {"detector.Stop",
+            "~detector",
+            "collector.Stop(shutdownOngoing=1)",
             "~collector",
             "exporter.Cleanup(skipExporterCleanup=1)",
             "~exporter"}}
@@ -729,8 +887,8 @@ TEST_F(ProfilingSessionTests, DestructionWithoutStopDiscardsSamples) {
   EXPECT_EQ(
       _factory.events,
       Join(
-          {{"detector.Stop", "~detector"},
-           kReleasedSampler,
+          {kReleasedSampler,
+           {"detector.Stop", "~detector"},
            kDiscardedCollectorAndExporter}
       )
   );
@@ -764,6 +922,7 @@ TEST_F(ProfilingSessionTests, MonitorWindowHangsForwardsProbeAndRumContext) {
 
   ASSERT_TRUE(session->MonitorWindowHangs(_fakeWindow, kFakeProbeMessageId));
   EXPECT_EQ(_factory.events, (Events{"CreateDetector", "detector.MonitorWindowHangs"}));
+  EXPECT_EQ(_factory.detectorSessionId, _lastSessionId);
   EXPECT_EQ(_factory.detectorProbeMessageId, kFakeProbeMessageId);
   EXPECT_EQ(_factory.detectorRumViewContextProvider, &_rumViewContext);
 }

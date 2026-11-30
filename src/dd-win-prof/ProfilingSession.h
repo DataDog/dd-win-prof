@@ -49,6 +49,7 @@ class ISessionComponentFactory {
       IViewVitalsAccumulator* pViewVitalsAccumulator
   ) = 0;
   virtual std::unique_ptr<IUiHangDetector> CreateUiHangDetector(
+      uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
       IRumViewContextProvider* pRumViewContextProvider
@@ -72,7 +73,7 @@ class ISessionComponentFactory {
 // Start order: providers -> exporter -> collector -> sampler, then the collector
 // workers and the sampler thread. A failed Start releases what was created in reverse
 // order, without final export or callback.
-// Stop order: detector -> sampler -> collector (final export) -> exporter -> providers.
+// Stop order: sampler -> detector -> collector (final export) -> exporter -> providers.
 // Every worker is joined before its owner is destroyed.
 //
 // Not thread-safe: Profiler serializes Start, MonitorWindowHangs and Stop.
@@ -130,7 +131,7 @@ class ProfilingSession {
 
   bool Prepare();
   bool Activate(bool underLoaderLock);
-  // Releases the components in reverse start order.
+  // Releases the components in stop order.
   void TearDown(Release release);
 
   const uint64_t _id;
@@ -143,12 +144,12 @@ class ProfilingSession {
   bool _hasStarted = false;
   bool _isRunning = false;
 
-  // declared in start order, so that even the implicit destruction is reversed
+  // declared in reverse TearDown order, so that implicit destruction matches it
   std::unique_ptr<CpuTimeProvider> _pCpuTimeProvider;
   std::unique_ptr<WallTimeProvider> _pWallTimeProvider;
   std::unique_ptr<UiHangProvider> _pUiHangProvider;
   std::unique_ptr<IProfileExporter> _pProfileExporter;
   std::unique_ptr<ISamplesCollector> _pSamplesCollector;
-  std::unique_ptr<IStackSamplerLoop> _pStackSamplerLoop;
   std::unique_ptr<IUiHangDetector> _pUiHangDetector;
+  std::unique_ptr<IStackSamplerLoop> _pStackSamplerLoop;
 };

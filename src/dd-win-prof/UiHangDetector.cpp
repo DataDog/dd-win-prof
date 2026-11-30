@@ -87,21 +87,28 @@ constinit Win32UiHangDetectorRuntime g_win32Runtime;
 }  // namespace
 
 UiHangDetector::UiHangDetector(
+    uint64_t sessionId,
     UINT hangProbeMessageId,
     UiHangProvider* pHangProvider,
     IRumViewContextProvider* pRumViewContextProvider
 )
     : UiHangDetector(
-          hangProbeMessageId, pHangProvider, pRumViewContextProvider, g_win32Runtime
+          sessionId,
+          hangProbeMessageId,
+          pHangProvider,
+          pRumViewContextProvider,
+          g_win32Runtime
       ) {}
 
 UiHangDetector::UiHangDetector(
+    uint64_t sessionId,
     UINT hangProbeMessageId,
     UiHangProvider* pHangProvider,
     IRumViewContextProvider* pRumViewContextProvider,
     IUiHangDetectorRuntime& runtime
 )
     : _runtime(runtime),
+      _sessionId(sessionId),
       _hangProbeMessageId(hangProbeMessageId),
       _hWnd(nullptr),
       _pHangProvider(pHangProvider),
@@ -299,6 +306,19 @@ void UiHangDetector::Deactivate() noexcept {
     WarnNoexcept("Failed to clear the active UI hang detector.");
   }
 
+  // The watchdog is gone, so a hang still active stays without an end sample. Its
+  // marker must not keep suppressing wait samples, and the next wait sample must not
+  // count the hang duration.
+  if (_state == WatchdogState::Hang) {
+    _state = WatchdogState::None;
+    try {
+      _pThreadInfo->SetLastWaitSampleTimestamp(_runtime.GetHighPrecisionTimestamp());
+    } catch (...) {
+      WarnNoexcept("Failed to reset the wait timestamp of the UI thread.");
+    }
+    _pThreadInfo->SetHangDetected(false);
+  }
+
   if (_stopEvent != nullptr) {
     try {
       if (_runtime.CloseHandle(_stopEvent) == FALSE) {
@@ -378,9 +398,10 @@ void UiHangDetector::AddHangSample(
 
 // Run on the monitored window's thread, called from the message hook
 void UiHangDetector::ProcessMessage(const MSG& message) {
-  // notify the Detector that the probe message has been processed (i.e. the UI should
-  // be responsive)
-  if ((message.hwnd == _hWnd) && (message.message == _hangProbeMessageId)) {
+  // notify the Detector that its probe message has been processed (i.e. the UI should
+  // be responsive); a probe posted by another session is ignored
+  if ((message.hwnd == _hWnd) && (message.message == _hangProbeMessageId) &&
+      (message.wParam == static_cast<WPARAM>(_sessionId))) {
     auto now = _runtime.GetHighPrecisionTimestamp();
     _processedProbeTimestamp.store(now);
 
@@ -398,7 +419,9 @@ bool UiHangDetector::PostProbeMessage() {
   _processedProbeTimestamp.store(0ns);
   _isProcessed.store(false);
 
-  if (!_runtime.PostMessageW(_hWnd, _hangProbeMessageId, 0, 0)) {
+  if (!_runtime.PostMessageW(
+          _hWnd, _hangProbeMessageId, static_cast<WPARAM>(_sessionId), 0
+      )) {
     // TODO: should be map this to a hang (i.e. queue might be full)?
     DWORD lastError = ::GetLastError();
     Log::Debug(

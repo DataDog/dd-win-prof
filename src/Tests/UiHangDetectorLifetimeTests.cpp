@@ -24,6 +24,7 @@
 namespace {
 const HWND kWindow = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xC0DE0));
 constexpr UINT kProbeMessage = 0xC0DE;
+constexpr uint64_t kSessionId = 7;
 constexpr DWORD kUiThreadId = 0x4242;
 constexpr DWORD kUnmonitoredThreadId = 0x4343;
 
@@ -99,6 +100,7 @@ MSG ProbeMessage() {
   MSG msg{};
   msg.hwnd = kWindow;
   msg.message = kProbeMessage;
+  msg.wParam = static_cast<WPARAM>(kSessionId);
   return msg;
 }
 
@@ -626,9 +628,9 @@ class UiHangDetectorLifetimeTests : public ::testing::Test {
   }
 
   std::unique_ptr<UiHangDetector> MakeDetector() {
-    return std::unique_ptr<UiHangDetector>(
-        new UiHangDetector(kProbeMessage, &_hangProvider, &_rumViewProvider, _runtime)
-    );
+    return std::unique_ptr<UiHangDetector>(new UiHangDetector(
+        kSessionId, kProbeMessage, &_hangProvider, &_rumViewProvider, _runtime
+    ));
   }
 
   static HookView ObserveHook() {
@@ -729,7 +731,7 @@ TEST_F(UiHangDetectorLifetimeTests, UnusedDetectorTouchesNothing) {
 }
 
 TEST_F(UiHangDetectorLifetimeTests, PublicConstructorUsesProductionRuntime) {
-  UiHangDetector detector(kProbeMessage, &_hangProvider, &_rumViewProvider);
+  UiHangDetector detector(kSessionId, kProbeMessage, &_hangProvider, &_rumViewProvider);
   detector.Stop();
 }
 

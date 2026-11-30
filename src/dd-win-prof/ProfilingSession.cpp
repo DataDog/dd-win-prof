@@ -86,12 +86,13 @@ class DefaultComponentFactory final : public ISessionComponentFactory {
 
   // the hook is thread-specific, so no DLL hMod
   std::unique_ptr<IUiHangDetector> CreateUiHangDetector(
+      uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
       IRumViewContextProvider* pRumViewContextProvider
   ) override {
     return std::make_unique<UiHangDetector>(
-        hangProbeMessageId, pHangProvider, pRumViewContextProvider
+        sessionId, hangProbeMessageId, pHangProvider, pRumViewContextProvider
     );
   }
 };
@@ -213,7 +214,7 @@ bool ProfilingSession::MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId) {
   }
 
   auto pUiHangDetector = _factory.CreateUiHangDetector(
-      hangProbeMessageId, _pUiHangProvider.get(), _services.rumViewContextProvider
+      _id, hangProbeMessageId, _pUiHangProvider.get(), _services.rumViewContextProvider
   );
   if (!pUiHangDetector->MonitorWindowHangs(hWnd, _services.threadList)) {
     return false;
@@ -240,16 +241,19 @@ void ProfilingSession::TearDown(Release release) {
   const bool isStop = (release == Release::Stop) || (release == Release::ShutdownStop);
   const bool shutdownOngoing = (release == Release::ShutdownStop);
 
-  if (_pUiHangDetector != nullptr) {
-    _pUiHangDetector->Stop();
-    _pUiHangDetector.reset();
-  }
-
+  // Stop the sampler before the UI hang detector: an active hang must keep
+  // suppressing wait samples until sampling ends, and detector teardown resets the
+  // UI thread's hang marker and wait timestamp.
   // After a failed start, the sampler thread does not exist: resetting the loop does
   // not join it, which would hang under the loader lock.
   if (_pStackSamplerLoop != nullptr) {
     _pStackSamplerLoop->Stop();
     _pStackSamplerLoop.reset();
+  }
+
+  if (_pUiHangDetector != nullptr) {
+    _pUiHangDetector->Stop();
+    _pUiHangDetector.reset();
   }
 
   if (_pSamplesCollector != nullptr) {
