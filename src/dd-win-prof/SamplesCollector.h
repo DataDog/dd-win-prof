@@ -18,17 +18,29 @@
 #include "ProfileExporter.h"
 #include "pch.h"
 
-class SamplesCollector {
+// The collector as seen by ProfilingSession. Tests provide their own implementation.
+class ISamplesCollector {
+ public:
+  virtual ~ISamplesCollector() = default;
+
+  virtual void Register(ISamplesProvider* samplesProvider) = 0;
+  virtual bool Start(bool underLoaderLock) = 0;
+  virtual void Abort(bool underLoaderLock) = 0;
+  virtual std::optional<FinalExportStatus> Stop(bool shutdownOngoing) = 0;
+  virtual void SignalShutdown() = 0;
+};
+
+class SamplesCollector : public ISamplesCollector {
  public:
   // creates a worker thread running the given routine; tests inject failures here
   using ThreadFactory = std::function<std::thread(std::function<void()>)>;
 
   SamplesCollector(
       Configuration* pConfiguration,
-      ProfileExporter* exporter,
+      IProfileExporter* exporter,
       ThreadFactory threadFactory = nullptr
   );
-  ~SamplesCollector();
+  ~SamplesCollector() override;
 
   // One instance runs at most once: each profiling session creates its own collector.
   // Start() starts both workers or none: if the second one cannot be created, the
@@ -39,16 +51,16 @@ class SamplesCollector {
   // underLoaderLock: Start() and Abort() are called from DllMain. Workers created in
   // this DllMain call cannot run before it returns, so they are detached instead of
   // joined; they exit on their first wait without touching this instance.
-  bool Start(bool underLoaderLock = false);
+  bool Start(bool underLoaderLock = false) override;
   // stops the workers without collecting or exporting
-  void Abort(bool underLoaderLock = false);
+  void Abort(bool underLoaderLock = false) override;
   // Returns the final export status, or nullopt when no final export is attempted.
-  std::optional<FinalExportStatus> Stop(bool shutdownOngoing = false);
-  void Register(ISamplesProvider* samplesProvider);
+  std::optional<FinalExportStatus> Stop(bool shutdownOngoing = false) override;
+  void Register(ISamplesProvider* samplesProvider) override;
   void Export();
   FinalExportStatus ExportFinal();
   bool IsShutdownReceived() const;
-  void SignalShutdown();
+  void SignalShutdown() override;
 
  private:
   friend class SamplesCollectorTests;
@@ -92,5 +104,5 @@ class SamplesCollector {
   std::atomic<bool> _shutdownReceived{false};
 
   std::forward_list<std::pair<ISamplesProvider*, uint64_t>> _samplesProviders;
-  ProfileExporter* _exporter;
+  IProfileExporter* _exporter;
 };

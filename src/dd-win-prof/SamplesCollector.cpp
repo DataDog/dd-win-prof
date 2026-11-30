@@ -14,7 +14,7 @@
 
 SamplesCollector::SamplesCollector(
     Configuration* pConfiguration,
-    ProfileExporter* exporter,
+    IProfileExporter* exporter,
     ThreadFactory threadFactory
 )
     : _uploadInterval(pConfiguration->GetUploadInterval()),
