@@ -62,6 +62,7 @@ bool OpSysTools::GetNativeThreadName(HANDLE handle, std::string& name) {
       ::WideCharToMultiByte(CP_UTF8, 0, pThreadDescr, -1, NULL, 0, NULL, NULL);
   name = std::string(sizeNeeded, 0);
   ::WideCharToMultiByte(CP_UTF8, 0, pThreadDescr, -1, &name[0], sizeNeeded, NULL, NULL);
+  ::LocalFree(pThreadDescr);
 
   // Remove null terminator
   if (!name.empty() && name.back() == '\0') {
