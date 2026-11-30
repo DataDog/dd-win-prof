@@ -17,13 +17,19 @@
 // --hang-cycles) drives the same hangs from a worker thread that posts a private
 // WM_APP_HANG message to the UI thread, then closes the window when done.
 // --test-profiler-lifecycle additionally exercises invalid API calls and runs
-// two complete start/monitor/stop sessions in the same process. The process
-// exit code is non-zero if any profiler operation fails unexpectedly.
+// two complete start/monitor/stop sessions in the same process.
+// --soak-sessions runs many sessions on the same window instead (see SoakProc).
+// The process exit code is non-zero if any profiler operation fails unexpectedly.
 
 #include <Windows.h>
+#include <psapi.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
 #include <string>
@@ -55,6 +61,17 @@ enum class HangKind { Sleep, Wait, Cpu, All };
 // request a hang. wParam is a HangKind (Sleep/Wait/Cpu); the hang runs on the
 // UI thread inside the handler, which is exactly what the detector must catch.
 constexpr UINT WM_APP_HANG = WM_APP + 1;
+
+// Soak mode messages: block the UI thread until g_soakEvent is set, or sleep for
+// kSoakSleepMs and record when the sleep ended.
+constexpr UINT WM_APP_SOAK_BLOCK = WM_APP + 2;
+constexpr UINT WM_APP_SOAK_SLEEP = WM_APP + 3;
+
+// Soak mode timings: kSoakStepMs leaves the watchdog time to detect a hang or to see
+// the window responsive again (threshold 96 ms, tick 32 ms).
+constexpr UINT kSoakStepMs = 300;
+constexpr UINT kSoakSleepMs = 150;
+constexpr DWORD kSoakBlockTimeoutMs = 30000;
 
 // Time the automation worker waits, on top of the hang duration, before posting
 // the next hang. It lets the UI thread pump long enough for the watchdog to
@@ -103,6 +120,12 @@ HangKind g_autoKind = HangKind::All;
 UINT g_autoDurationMs = 1500;
 UINT g_autoCycles = 2;
 bool g_testProfilerLifecycle = false;
+
+// Soak settings (--soak-sessions, --soak-report); soak mode when g_soakSessions > 0.
+UINT g_soakSessions = 0;
+std::wstring g_soakReport;
+HANDLE g_soakEvent = nullptr;
+std::atomic<long long> g_soakSleepEndNs{0};
 
 // Worker thread handle (owned; joined in WM_DESTROY) and the process exit code
 // reported through PostQuitMessage so the CI harness can gate on it.
@@ -292,6 +315,20 @@ RECT GetClockRect(HWND hwnd) {
   return r;
 }
 
+// Service name/environment come from the command line (--name/--env); when
+// omitted, the profiler falls back to environment variables. The config points into
+// pprofDir, which must outlive the SetupProfiler() call.
+ProfilerConfig MakeProfilerConfig(const std::string& pprofDir) {
+  ProfilerConfig config{};
+  config.size = sizeof(config);
+  config.serviceName =
+      g_serviceName.empty() ? "dd-win-prof-uiapp" : g_serviceName.c_str();
+  config.serviceEnvironment = g_serviceEnv.empty() ? nullptr : g_serviceEnv.c_str();
+  config.pprofOutputDirectory = pprofDir.empty() ? nullptr : pprofDir.c_str();
+  config.symbolizeCallstacks = g_symbolize;
+  return config;
+}
+
 // Automation worker thread. Runs off the UI thread so it keeps its own clock
 // even while the UI thread is frozen in a hang: it posts WM_APP_HANG, waits for
 // the hang plus a recovery gap, and repeats for the requested cycles/kinds.
@@ -383,6 +420,145 @@ DWORD WINAPI AutomationProc(LPVOID param) {
   return 0;
 }
 
+// Same clock as the profiler's sample timestamps.
+long long NowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch()
+  )
+      .count();
+}
+
+struct ProcessResources {
+  DWORD threads = 0;
+  DWORD handles = 0;
+  SIZE_T privateBytes = 0;
+};
+
+bool GetProcessResources(ProcessResources& resources) {
+  HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  const DWORD pid = ::GetCurrentProcessId();
+  THREADENTRY32 entry{};
+  entry.dwSize = sizeof(entry);
+  for (BOOL found = ::Thread32First(snapshot, &entry); found;
+       found = ::Thread32Next(snapshot, &entry)) {
+    if (entry.th32OwnerProcessID == pid) {
+      ++resources.threads;
+    }
+  }
+  ::CloseHandle(snapshot);
+
+  PROCESS_MEMORY_COUNTERS_EX memory{};
+  if (!::GetProcessHandleCount(::GetCurrentProcess(), &resources.handles) ||
+      !::GetProcessMemoryInfo(
+          ::GetCurrentProcess(),
+          reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory),
+          sizeof(memory)
+      )) {
+    return false;
+  }
+  resources.privateBytes = memory.PrivateUsage;
+  return true;
+}
+
+// Each session writes its profile to <pprofdir>\session_<n>.
+bool StartSoakSession(HWND hwnd, UINT session) {
+  char name[32];
+  std::snprintf(name, sizeof(name), "\\session_%04u", session);
+  const std::string dir = g_pprofDir + name;
+  const ProfilerConfig config = MakeProfilerConfig(dir);
+  return SetupProfiler(&config) && StartProfiler() && MonitorWindowHangs(hwnd);
+}
+
+// Soak worker: runs g_soakSessions sessions on the same window. Each session is
+// stopped while the UI thread is blocked in a detected hang, so its last probe stays
+// queued. A Sleep hang is queued behind that stale probe, then the next session starts
+// and detects the ongoing hang. When the block is released, the UI thread removes the
+// stale probe, sleeps, then removes the new session's probe: only that last one may
+// end the hang. After each Stop, one report row records the Stop duration, the
+// process resources, and when the block preceding this session was released and the
+// Sleep hang ended (0 for the first session).
+DWORD WINAPI SoakProc(LPVOID param) {
+  HWND hwnd = static_cast<HWND>(param);
+
+  FILE* report = nullptr;
+  if (_wfopen_s(&report, g_soakReport.c_str(), L"w") != 0) {
+    g_exitCode = 30;
+    ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    return 0;
+  }
+  std::fprintf(
+      report, "session,stop_ms,threads,handles,private_bytes,release_ns,sleep_end_ns\n"
+  );
+
+  ::Sleep(kWarmupMs);
+  if (!StartSoakSession(hwnd, 1)) {
+    g_exitCode = 31;
+  }
+  ::Sleep(kSoakStepMs);
+
+  long long releaseNs = 0;
+  long long sleepEndNs = 0;
+  for (UINT session = 1; (g_exitCode == 0) && (session <= g_soakSessions); ++session) {
+    ::ResetEvent(g_soakEvent);
+    ::PostMessageW(hwnd, WM_APP_SOAK_BLOCK, 0, 0);
+    ::Sleep(kSoakStepMs);
+
+    const auto stopStart = std::chrono::steady_clock::now();
+    StopProfiler();
+    const auto stopMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - stopStart
+    )
+                            .count();
+
+    ProcessResources resources;
+    if (!GetProcessResources(resources)) {
+      g_exitCode = 32;
+      break;
+    }
+    std::fprintf(
+        report,
+        "%u,%lld,%lu,%lu,%zu,%lld,%lld\n",
+        session,
+        static_cast<long long>(stopMs),
+        resources.threads,
+        resources.handles,
+        resources.privateBytes,
+        releaseNs,
+        sleepEndNs
+    );
+    std::fflush(report);
+
+    if (session == g_soakSessions) {
+      break;
+    }
+
+    g_soakSleepEndNs.store(0);
+    ::PostMessageW(hwnd, WM_APP_SOAK_SLEEP, 0, 0);
+    if (!StartSoakSession(hwnd, session + 1)) {
+      g_exitCode = 33;
+      break;
+    }
+    ::Sleep(kSoakStepMs);
+
+    releaseNs = NowNs();
+    ::SetEvent(g_soakEvent);
+    ::Sleep(kSoakSleepMs + kSoakStepMs);
+    sleepEndNs = g_soakSleepEndNs.load();
+  }
+
+  ::SetEvent(g_soakEvent);
+  std::fclose(report);
+  if (g_exitCode != 0) {
+    // a session may still be running after a failure
+    StopProfiler();
+  }
+  ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+  return 0;
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
   switch (message) {
     case WM_CREATE: {
@@ -391,16 +567,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
       g_waitEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
       SetTimer(hwnd, ID_CLOCK_TIMER, CLOCK_INTERVAL_MS, nullptr);
 
+      // The soak worker starts and stops every session itself.
+      if (g_soakSessions > 0) {
+        g_soakEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (g_soakEvent != nullptr) {
+          g_autoThread = ::CreateThread(nullptr, 0, SoakProc, hwnd, 0, nullptr);
+        }
+        if (g_autoThread == nullptr) {
+          g_exitCode = 11;
+          ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        return 0;
+      }
+
       // Start the profiler and register this window for UI hang monitoring.
-      // Service name/environment come from the command line (--name/--env);
-      // when omitted, the profiler falls back to environment variables.
-      ProfilerConfig config{};
-      config.size = sizeof(config);
-      config.serviceName =
-          g_serviceName.empty() ? "dd-win-prof-uiapp" : g_serviceName.c_str();
-      config.serviceEnvironment = g_serviceEnv.empty() ? nullptr : g_serviceEnv.c_str();
-      config.pprofOutputDirectory = g_pprofDir.empty() ? nullptr : g_pprofDir.c_str();
-      config.symbolizeCallstacks = g_symbolize;
+      ProfilerConfig config = MakeProfilerConfig(g_pprofDir);
 
       if (g_testProfilerLifecycle) {
         // Stop has no return value, so the integration test verifies its warning
@@ -522,6 +703,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
       return 0;
     }
 
+    case WM_APP_SOAK_BLOCK:
+      WaitForSingleObject(g_soakEvent, kSoakBlockTimeoutMs);
+      return 0;
+
+    case WM_APP_SOAK_SLEEP:
+      Sleep(kSoakSleepMs);
+      g_soakSleepEndNs.store(NowNs());
+      return 0;
+
     case WM_PAINT: {
       PAINTSTRUCT ps{};
       HDC hdc = BeginPaint(hwnd, &ps);
@@ -618,6 +808,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         CloseHandle(g_waitEvent);
         g_waitEvent = nullptr;
       }
+      if (g_soakEvent) {
+        CloseHandle(g_soakEvent);
+        g_soakEvent = nullptr;
+      }
       if (g_profilerStarted) {
         StopProfiler();
       }
@@ -691,6 +885,9 @@ bool ParsePositiveUInt(const wchar_t* value, UINT& result) {
 //   --hang-cycles <n>      Number of hangs per kind (positive integer)
 //   --test-profiler-lifecycle
 //                          Exercise invalid calls and restart once
+//   --soak-sessions <n>    Run n sessions on the same window (needs --pprofdir
+//                          and --soak-report)
+//   --soak-report <file>   CSV report of the soak, one row per session
 // Unknown arguments are ignored. Values are stored into the g_* globals.
 // Returns false if an automation option is present but malformed.
 bool ParseCommandLine() {
@@ -727,7 +924,17 @@ bool ParseCommandLine() {
       if (!hasValue || !ParsePositiveUInt(argv[++i], g_autoCycles)) {
         ok = false;
       }
+    } else if (_wcsicmp(argv[i], L"--soak-sessions") == 0) {
+      if (!hasValue || !ParsePositiveUInt(argv[++i], g_soakSessions)) {
+        ok = false;
+      }
+    } else if (_wcsicmp(argv[i], L"--soak-report") == 0 && hasValue) {
+      g_soakReport = argv[++i];
     }
+  }
+
+  if ((g_soakSessions > 0) && (g_pprofDir.empty() || g_soakReport.empty())) {
+    ok = false;
   }
 
   LocalFree(argv);

@@ -91,6 +91,36 @@ build/src/UIApp/Debug/UIApp.exe --auto-hang all --hang-duration-ms 1500 `
   --hang-cycles 1 --pprofdir "$env:TEMP/ui-hangs" --symbolize
 ```
 
+### UI restart soak (no API key required)
+
+Runs `UIApp.exe --soak-sessions`: many Start -> MonitorWindowHangs -> Stop
+sessions on the same window. Each Stop happens during a detected hang, and the
+next session starts while the UI thread is still blocked, with the previous
+session's probe still queued. `validate_restart_soak.py` checks that the hang
+active at Stop gets no end sample, that the stale probe does not end the next
+session's hang, and that the next session emits wait samples before its first
+hang (no hang marker carried over). After warm-up, the thread count, handle count
+and private memory measured after each Stop must show no sustained growth: the
+median of the last quarter of sessions may exceed the median of the first quarter
+by at most 4 threads, 16 handles and 1 MB. A failure names the session and the
+category. CI runs 50 sessions in Release (about 1 minute).
+
+```powershell
+pwsh .\test_restart_soak.ps1 -Config Release
+pwsh .\test_restart_soak.ps1 -Sessions 1000 -Config Release   # about 20 minutes
+```
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `-Config` | `Auto` | Build config: `Debug`, `Release`, or `Auto` |
+| `-Sessions` | `50` | Number of sessions |
+| `-WarmupSessions` | `10` | Sessions excluded from the growth check (one-time initialization) |
+| `-OutputRoot` | `%TEMP%\dd-restart-soak` | Parent folder; each run creates a `yyyyMMdd_HHmmss` subfolder with `soak.csv`, per-session `pprof` folders and `logs` |
+| `-KeepArtifacts` | *(off)* | Keep artifacts even on success (kept automatically on failure) |
+
+`soak.csv` has one row per session: Stop duration, threads, handles and private
+bytes after Stop, and the times used by the stale-probe check.
+
 ### Send test (API key required)
 
 Validates everything in the local test **plus** that the profile was successfully sent to the backend (HTTP 200). Requires a real Datadog agent URL and API key.
@@ -114,6 +144,7 @@ Validates everything in the local test **plus** that the profile was successfull
 | `test_rum_scenario.ps1` | Runner scenario 5 (local) | Log messages; pprof samples carry expected `rum.view_id` / `trace endpoint` labels; samples without RUM labels exist during "no active view" gaps; `.rum-views.json` files contain view and session records with valid timestamps and durations |
 | `test_rum_scenario_send.ps1` | Runner scenario 5 (with send) | Everything above **plus** successful profile upload to the backend (HTTP 200, no send errors) |
 | `test_ui_hangs.ps1` | UIApp Sleep / Wait / CPU hangs and profiler restart (local) | Per kind: UIApp exits cleanly, final export logged, and `UIHang=true/false` pairs on `UIApp_Main` have the expected reason stack, `ui-hang-time > 0`, zero CPU/wall/wait values, ordered timestamps, no ordinary wait overlapping a detected hang, and (CPU) positive `cpu-time` during the hang. The lifecycle case verifies invalid API calls and one hang pair in each of two session-specific RUM views. |
+| `test_restart_soak.ps1` | UIApp repeated sessions on one window (local) | Stop during an active hang is bounded and emits no end sample, a stale probe does not end the next session's hang, no hang marker carries over, and no sustained thread, handle or private memory growth after warm-up |
 
 ## Regular regression tests
 
@@ -173,9 +204,11 @@ src/integration-tests/
   profile.proto                # Google pprof protobuf definition
   pprof_utils.py               # LZ4/Zstd decompress + protobuf parse + JSON output
   validate_ui_hangs.py         # UI-hang pprof validator (values, labels, stacks, timing)
+  validate_restart_soak.py     # Per-session checks of the restart soak profiles
   test_rum_scenario.ps1        # RUM scenario 5 integration test (local, no API key)
   test_rum_scenario_send.ps1   # RUM scenario 5 integration test (with backend send)
   test_ui_hangs.ps1            # UIApp UI-hang integration test (local, no API key)
+  test_restart_soak.ps1        # UIApp restart soak (local, no API key)
   README.md                    # This file
 ```
 
