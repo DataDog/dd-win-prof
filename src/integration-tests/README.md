@@ -101,9 +101,9 @@ active at Stop gets no end sample, that the stale probe does not end the next
 session's hang, and that the next session emits wait samples before its first
 hang (no hang marker carried over). After warm-up, the thread count, handle count
 and private memory measured after each Stop must show no sustained growth: the
-median of the last quarter of sessions may exceed the median of the first quarter
-by at most 4 threads, 16 handles and 1 MB. A failure names the session and the
-category. CI runs 50 sessions in Release (about 1 minute).
+lowest value of the last quarter of sessions may exceed the lowest value of the
+first quarter by at most 4 threads, 16 handles and 1 MB. A failure names the
+session and the category. CI runs 50 sessions in Release (about 1 minute).
 
 ```powershell
 pwsh .\test_restart_soak.ps1 -Config Release

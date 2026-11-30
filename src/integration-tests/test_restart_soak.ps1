@@ -37,9 +37,11 @@ $uiAppDir  = Join-Path $scriptDir "..\UIApp"
 # A Stop includes the final export, written to a local file.
 $MaxStopMs = 5000
 # Growth tolerances. Threads and handles: a few system thread-pool threads and
-# their handles come and go (+2 threads, +3 handles seen). Private memory: heap
-# noise of a few hundred KB between sessions. One leaked handle or thread per
-# session exceeds them within 40 measured sessions.
+# their handles appear over time (+3 threads, +6 handles in 1000 sessions).
+# Private memory: it swings by about 2.5 MB between sessions as the heap commits
+# and releases memory, so only its lowest values are compared. One leaked handle or
+# thread per session exceeds them within 40 measured sessions; 1 KB of memory per
+# session within 1000.
 $ThreadTolerance = 4
 $HandleTolerance = 16
 $PrivateToleranceBytes = 1MB
@@ -122,14 +124,9 @@ $output | ForEach-Object { Write-Host "    $_" }
 Assert ($validatorExit -eq 0) "validate_restart_soak.py passed (exit $validatorExit)"
 
 # -- Resource growth after warm-up ---------------------------------------------
-# Sustained growth: the median of the last quarter of the measured sessions exceeds
-# the median of the first quarter by more than the tolerance. Medians ignore
-# transient spikes; a failure names the first session over the limit.
-function Get-Median([long[]]$values) {
-    $sorted = @($values | Sort-Object)
-    return $sorted[[math]::Floor(($sorted.Count - 1) / 2)]
-}
-
+# Sustained growth: the lowest value of the last quarter of the measured sessions
+# exceeds the lowest value of the first quarter by more than the tolerance. Lowest
+# values ignore transient peaks; a failure names the first session over the limit.
 $measured = @($rows | Where-Object { [int]$_.session -gt $WarmupSessions })
 if ($measured.Count -ge 4) {
     $quarter = [math]::Floor($measured.Count / 4)
@@ -141,12 +138,12 @@ if ($measured.Count -ge 4) {
     foreach ($category in $categories) {
         $column = $category.Column
         $values = [long[]]@($measured | ForEach-Object { [long]$_.$column })
-        $first = Get-Median $values[0..($quarter - 1)]
-        $last = Get-Median $values[($values.Count - $quarter)..($values.Count - 1)]
+        $first = ($values[0..($quarter - 1)] | Measure-Object -Minimum).Minimum
+        $last = ($values[($values.Count - $quarter)..($values.Count - 1)] | Measure-Object -Minimum).Minimum
         $limit = $first + $category.Tolerance
         $perSession = [math]::Round(($last - $first) / ($values.Count - $quarter))
         $max = ($values | Measure-Object -Maximum).Maximum
-        $detail = "first-quarter median $first, last-quarter median $last, max $max, " +
+        $detail = "first-quarter min $first, last-quarter min $last, max $max, " +
             "$perSession per session, tolerance $($category.Tolerance)"
         if ($last -gt $limit) {
             $over = $measured | Where-Object { [long]$_.$column -gt $limit } | Select-Object -First 1
