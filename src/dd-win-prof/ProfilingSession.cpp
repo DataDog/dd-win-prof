@@ -241,16 +241,19 @@ void ProfilingSession::TearDown(Release release) {
   const bool isStop = (release == Release::Stop) || (release == Release::ShutdownStop);
   const bool shutdownOngoing = (release == Release::ShutdownStop);
 
-  if (_pUiHangDetector != nullptr) {
-    _pUiHangDetector->Stop();
-    _pUiHangDetector.reset();
-  }
-
+  // Stop the sampler before the UI hang detector: an active hang must keep
+  // suppressing wait samples until sampling ends, and detector teardown resets the
+  // UI thread's hang marker and wait timestamp.
   // After a failed start, the sampler thread does not exist: resetting the loop does
   // not join it, which would hang under the loader lock.
   if (_pStackSamplerLoop != nullptr) {
     _pStackSamplerLoop->Stop();
     _pStackSamplerLoop.reset();
+  }
+
+  if (_pUiHangDetector != nullptr) {
+    _pUiHangDetector->Stop();
+    _pUiHangDetector.reset();
   }
 
   if (_pSamplesCollector != nullptr) {
