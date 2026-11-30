@@ -43,6 +43,19 @@ const char* ToString(FinalExportStatus status) noexcept;
 // NotExported. Applies to periodic and final exports.
 bool IsExportSuccessful(FinalExportStatus status) noexcept;
 
+// The exporter as seen by ProfilingSession and SamplesCollector. Tests provide their
+// own implementation.
+class IProfileExporter {
+ public:
+  virtual ~IProfileExporter() = default;
+
+  virtual bool Initialize() = 0;
+  virtual bool Add(std::shared_ptr<Sample> const& sample) = 0;
+  virtual bool Export() = 0;
+  virtual FinalExportStatus ExportFinal() noexcept = 0;
+  virtual void Cleanup(bool skipExporterCleanup) = 0;
+};
+
 // Lifecycle: Initialize (retryable until it succeeds) -> Add/Export ->
 // ExportFinal (at most one attempt) -> Cleanup/destruction (never exports).
 //
@@ -60,7 +73,7 @@ bool IsExportSuccessful(FinalExportStatus status) noexcept;
 // Not thread-safe: callers must serialize Initialize, Add, Export, ExportFinal and
 // Cleanup. SamplesCollector does so with its export lock, and Profiler calls Cleanup
 // only after the collector threads are joined.
-class ProfileExporter {
+class ProfileExporter : public IProfileExporter {
  public:
   ProfileExporter(
       Configuration* pConfiguration,
@@ -70,22 +83,21 @@ class ProfileExporter {
       void* callbackUserData = nullptr,
       dd_win_prof::ProfileEncodingApi encodingApi = {}
   );
-  ~ProfileExporter() noexcept;
+  ~ProfileExporter() noexcept override;
   ProfileExporter(const ProfileExporter&) = delete;
   ProfileExporter& operator=(const ProfileExporter&) = delete;
 
   // Commits state only when every step succeeds. A failure releases partial state,
   // so the exporter can be retried or destroyed.
-  bool Initialize();
-  bool Add(std::shared_ptr<Sample> const& sample);
+  bool Initialize() override;
+  bool Add(std::shared_ptr<Sample> const& sample) override;
   // Periodic export: returns false when the profile could not be built or delivered.
   // The profile is reset either way, so the next export can recover.
-  bool Export();
+  bool Export() override;
   // The only final export path.
-  FinalExportStatus ExportFinal() noexcept;
-  void Cleanup(
-      bool skipExporterCleanup = false
-  );  // Explicit cleanup with option to skip exporter cleanup
+  FinalExportStatus ExportFinal() noexcept override;
+  // Explicit cleanup with option to skip exporter cleanup
+  void Cleanup(bool skipExporterCleanup = false) override;
 
   // True between a successful Initialize and Cleanup, including after ExportFinal
   bool IsInitialized() const {

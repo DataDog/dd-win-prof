@@ -6,8 +6,17 @@
 
 #include <utility>
 
+#include "CpuTimeProvider.h"
 #include "Log.h"
+#include "ProfileExporter.h"
+#include "RumContext.h"
 #include "SampleValueTypeProvider.h"
+#include "SamplesCollector.h"
+#include "StackSamplerLoop.h"
+#include "ThreadList.h"
+#include "UiHangDetector.h"
+#include "UiHangProvider.h"
+#include "WalltimeProvider.h"
 #include "pch.h"
 
 namespace {
@@ -32,6 +41,61 @@ void LogFinalStatus(std::optional<FinalExportStatus> finalStatus) {
       break;
   }
 }
+
+class DefaultComponentFactory final : public ISessionComponentFactory {
+ public:
+  std::unique_ptr<IProfileExporter> CreateExporter(
+      Configuration* pConfiguration,
+      std::span<const SampleValueType> sampleTypeDefinitions,
+      IRumRecordProvider* pRumRecordProvider,
+      ProfilingDataCallback callback,
+      void* callbackUserData
+  ) override {
+    return std::make_unique<ProfileExporter>(
+        pConfiguration,
+        sampleTypeDefinitions,
+        pRumRecordProvider,
+        callback,
+        callbackUserData
+    );
+  }
+
+  std::unique_ptr<ISamplesCollector> CreateCollector(
+      Configuration* pConfiguration, IProfileExporter* pExporter
+  ) override {
+    return std::make_unique<SamplesCollector>(pConfiguration, pExporter);
+  }
+
+  std::unique_ptr<IStackSamplerLoop> CreateSampler(
+      Configuration* pConfiguration,
+      ThreadList* pThreadList,
+      CpuTimeProvider* pCpuTimeProvider,
+      WallTimeProvider* pWallTimeProvider,
+      IRumViewContextProvider* pRumViewContextProvider,
+      IViewVitalsAccumulator* pViewVitalsAccumulator
+  ) override {
+    return std::make_unique<StackSamplerLoop>(
+        pConfiguration,
+        pThreadList,
+        pCpuTimeProvider,
+        pWallTimeProvider,
+        pRumViewContextProvider,
+        pViewVitalsAccumulator
+    );
+  }
+
+  // the hook is thread-specific, so no DLL hMod
+  std::unique_ptr<IUiHangDetector> CreateUiHangDetector(
+      UINT hangProbeMessageId,
+      UiHangProvider* pHangProvider,
+      IRumViewContextProvider* pRumViewContextProvider
+  ) override {
+    return std::make_unique<UiHangDetector>(
+        hangProbeMessageId, pHangProvider, pRumViewContextProvider
+    );
+  }
+};
+constinit DefaultComponentFactory g_defaultFactory;
 }  // namespace
 
 ProfilingSession::ProfilingSession(
@@ -39,18 +103,30 @@ ProfilingSession::ProfilingSession(
     const Configuration& configuration,
     ProfilingDataCallback callback,
     void* callbackUserData,
+    ProcessServices services
+)
+    : ProfilingSession(
+          id, configuration, callback, callbackUserData, services, g_defaultFactory
+      ) {}
+
+ProfilingSession::ProfilingSession(
+    uint64_t id,
+    const Configuration& configuration,
+    ProfilingDataCallback callback,
+    void* callbackUserData,
     ProcessServices services,
-    Hooks hooks
+    ISessionComponentFactory& factory
 )
     : _id(id),
       _configuration(configuration),
       _callback(callback),
       _callbackUserData(callbackUserData),
       _services(services),
-      _hooks(std::move(hooks)) {}
+      _factory(factory) {}
 
-// no final export: only Stop() exports
-ProfilingSession::~ProfilingSession() { TearDown(false, false); }
+// No final export: only Stop() exports. Once Start() has returned, the workers have
+// run, so they are joined.
+ProfilingSession::~ProfilingSession() { TearDown(Release::Rollback); }
 
 bool ProfilingSession::Start(bool underLoaderLock) {
   if (_hasStarted) {
@@ -58,28 +134,24 @@ bool ProfilingSession::Start(bool underLoaderLock) {
     return false;
   }
   _hasStarted = true;
-  _underLoaderLock = underLoaderLock;
 
   bool success = false;
   try {
-    success = Prepare() && Activate();
+    success = Prepare() && Activate(underLoaderLock);
   } catch (const std::exception& error) {
     Log::Error("Failed to start the profiling session: ", error.what());
+  } catch (...) {
+    Log::Error("Failed to start the profiling session: non-standard exception.");
   }
   if (!success) {
-    TearDown(false, false);
-    return false;
+    TearDown(underLoaderLock ? Release::RollbackUnderLoaderLock : Release::Rollback);
   }
-
-  _isRunning = true;
-  return true;
+  _isRunning = success;
+  return success;
 }
 
 // Creates the components; no thread runs yet.
 bool ProfilingSession::Prepare() {
-  if (IsFailureInjected(Step::CreateProviders)) {
-    return false;
-  }
   // ThreadInfo objects live for the lifetime of the process. Clear the previous
   // session's timestamps, hang marker, CPU baseline, and sampler iterators before
   // creating a new sampling loop.
@@ -90,12 +162,8 @@ bool ProfilingSession::Prepare() {
   _pUiHangProvider = std::make_unique<UiHangProvider>(valueTypeProvider);
   auto const& sampleTypeDefinitions = valueTypeProvider.GetValueTypes();
   Sample::SetValuesCount(sampleTypeDefinitions.size());
-  OnStep(Step::CreateProviders);
 
-  if (IsFailureInjected(Step::InitializeExporter)) {
-    return false;
-  }
-  _pProfileExporter = std::make_unique<ProfileExporter>(
+  _pProfileExporter = _factory.CreateExporter(
       &_configuration,
       sampleTypeDefinitions,
       _services.rumRecordProvider,
@@ -105,14 +173,9 @@ bool ProfilingSession::Prepare() {
   if (!_pProfileExporter->Initialize()) {
     return false;
   }
-  OnStep(Step::InitializeExporter);
 
-  if (IsFailureInjected(Step::CreateCollector)) {
-    return false;
-  }
-  _pSamplesCollector = std::make_unique<SamplesCollector>(
-      &_configuration, _pProfileExporter.get(), _hooks.collectorThreadFactory
-  );
+  _pSamplesCollector =
+      _factory.CreateCollector(&_configuration, _pProfileExporter.get());
   if (_configuration.IsCpuProfilingEnabled()) {
     _pSamplesCollector->Register(_pCpuTimeProvider.get());
   }
@@ -121,12 +184,8 @@ bool ProfilingSession::Prepare() {
   }
   // no configuration needed because enabled only when starting to monitor hang
   _pSamplesCollector->Register(_pUiHangProvider.get());
-  OnStep(Step::CreateCollector);
 
-  if (IsFailureInjected(Step::CreateSampler)) {
-    return false;
-  }
-  _pStackSamplerLoop = std::make_unique<StackSamplerLoop>(
+  _pStackSamplerLoop = _factory.CreateSampler(
       &_configuration,
       _services.threadList,
       _pCpuTimeProvider.get(),
@@ -134,24 +193,12 @@ bool ProfilingSession::Prepare() {
       _services.rumViewContextProvider,
       _services.viewVitalsAccumulator
   );
-  OnStep(Step::CreateSampler);
   return true;
 }
 
 // Starts the consumers before the producer.
-bool ProfilingSession::Activate() {
-  if (IsFailureInjected(Step::StartCollector) ||
-      !_pSamplesCollector->Start(_underLoaderLock)) {
-    return false;
-  }
-  OnStep(Step::StartCollector);
-
-  if (IsFailureInjected(Step::StartSampler)) {
-    return false;
-  }
-  _pStackSamplerLoop->Start();
-  OnStep(Step::StartSampler);
-  return true;
+bool ProfilingSession::Activate(bool underLoaderLock) {
+  return _pSamplesCollector->Start(underLoaderLock) && _pStackSamplerLoop->Start();
 }
 
 bool ProfilingSession::MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId) {
@@ -165,8 +212,7 @@ bool ProfilingSession::MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId) {
     return false;
   }
 
-  // the hook is thread-specific, so no DLL hMod
-  auto pUiHangDetector = std::make_unique<UiHangDetector>(
+  auto pUiHangDetector = _factory.CreateUiHangDetector(
       hangProbeMessageId, _pUiHangProvider.get(), _services.rumViewContextProvider
   );
   if (!pUiHangDetector->MonitorWindowHangs(hWnd, _services.threadList)) {
@@ -185,16 +231,18 @@ void ProfilingSession::Stop(bool shutdownOngoing) {
   if (shutdownOngoing) {
     _pSamplesCollector->SignalShutdown();
   }
-  TearDown(true, shutdownOngoing);
+  TearDown(shutdownOngoing ? Release::ShutdownStop : Release::Stop);
 }
 
-// Producers stop before the collector, the collector before the exporter it feeds,
-// and the exporter before the providers it reads value types from.
-void ProfilingSession::TearDown(bool finalExport, bool shutdownOngoing) {
+// Producers stop before the collector and the collector before the exporter it feeds.
+// The providers go last: the collector, the sampler and the detector use them.
+void ProfilingSession::TearDown(Release release) {
+  const bool isStop = (release == Release::Stop) || (release == Release::ShutdownStop);
+  const bool shutdownOngoing = (release == Release::ShutdownStop);
+
   if (_pUiHangDetector != nullptr) {
     _pUiHangDetector->Stop();
     _pUiHangDetector.reset();
-    OnStep(Step::StopDetector);
   }
 
   // After a failed start, the sampler thread does not exist: resetting the loop does
@@ -202,42 +250,26 @@ void ProfilingSession::TearDown(bool finalExport, bool shutdownOngoing) {
   if (_pStackSamplerLoop != nullptr) {
     _pStackSamplerLoop->Stop();
     _pStackSamplerLoop.reset();
-    OnStep(Step::StopSampler);
   }
 
   if (_pSamplesCollector != nullptr) {
-    if (finalExport) {
+    if (isStop) {
       LogFinalStatus(_pSamplesCollector->Stop(shutdownOngoing));
     } else {
-      _pSamplesCollector->Abort(_underLoaderLock);
+      _pSamplesCollector->Abort(release == Release::RollbackUnderLoaderLock);
     }
     _pSamplesCollector.reset();
-    OnStep(Step::StopCollector);
   }
 
   // the exporter destructor never exports
   if (_pProfileExporter != nullptr) {
-    if (finalExport) {
+    if (isStop) {
       _pProfileExporter->Cleanup(shutdownOngoing);
     }
     _pProfileExporter.reset();
-    OnStep(Step::ReleaseExporter);
   }
 
-  if (_pCpuTimeProvider != nullptr) {
-    _pUiHangProvider.reset();
-    _pWallTimeProvider.reset();
-    _pCpuTimeProvider.reset();
-    OnStep(Step::ReleaseProviders);
-  }
-}
-
-bool ProfilingSession::IsFailureInjected(Step step) const {
-  return _hooks.failStep && _hooks.failStep(step);
-}
-
-void ProfilingSession::OnStep(Step step) const {
-  if (_hooks.onStep) {
-    _hooks.onStep(step);
-  }
+  _pUiHangProvider.reset();
+  _pWallTimeProvider.reset();
+  _pCpuTimeProvider.reset();
 }

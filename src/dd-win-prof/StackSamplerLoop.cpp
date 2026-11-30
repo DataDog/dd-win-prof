@@ -48,27 +48,27 @@ StackSamplerLoop::StackSamplerLoop(
 
 StackSamplerLoop::~StackSamplerLoop() { Stop(); }
 
-void StackSamplerLoop::Start() {
+bool StackSamplerLoop::Start() {
   std::lock_guard<std::mutex> lifecycleLock(_lifecycleMutex);
 
   // avoid consuming resources if neither cpu nor walltime profiling is enabled
   if ((_pCpuTimeProvider == nullptr) && (_pWallTimeProvider == nullptr)) {
-    return;
+    return true;
   }
 
   if (_pLoopThread != nullptr) {
     Log::Warn("StackSamplerLoop is already running.");
-    return;
+    return true;
   }
 
   if (_hasStarted || IsStopRequested()) {
     Log::Warn("StackSamplerLoop cannot be restarted: create a new instance.");
-    return;
+    return false;
   }
 
   if (!_stopEvent.IsValid()) {
     Log::Error("Failed to create the StackSamplerLoop stop event.");
-    return;
+    return false;
   }
 
   _hasStarted = true;
@@ -76,6 +76,7 @@ void StackSamplerLoop::Start() {
     OpSysTools::SetNativeThreadName(ThreadName);
     MainLoop();
   });
+  return true;
 }
 
 void StackSamplerLoop::Stop() {

@@ -50,6 +50,15 @@ class IUiHangDetectorRuntime {
   ~IUiHangDetectorRuntime() = default;
 };
 
+// The detector as seen by ProfilingSession. Tests provide their own implementation.
+class IUiHangDetector {
+ public:
+  virtual ~IUiHangDetector() = default;
+
+  virtual bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noexcept = 0;
+  virtual void Stop() noexcept = 0;
+};
+
 // Detects hangs of a window by posting probe messages from a watchdog thread and
 // observing them from a message hook on the window's thread.
 //
@@ -59,17 +68,17 @@ class IUiHangDetectorRuntime {
 // being processed. Only one detector is active at a time, and MonitorWindowHangs() and
 // Stop() calls must not overlap, on any detector. Stop() is idempotent and a stopped
 // detector cannot monitor again.
-class UiHangDetector {
+class UiHangDetector : public IUiHangDetector {
  public:
   UiHangDetector(
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
       IRumViewContextProvider* pRumViewContextProvider
   );
-  ~UiHangDetector() noexcept;
+  ~UiHangDetector() noexcept override;
 
-  bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noexcept;
-  void Stop() noexcept;
+  bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noexcept override;
+  void Stop() noexcept override;
 
  private:
   friend class UiHangDetectorLifetimeTests;

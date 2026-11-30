@@ -21,7 +21,16 @@ typedef enum { WallTime, CpuTime } PROFILING_TYPE;
 
 const ULONG WAIT_REASON_NONE = 0xFFFF;
 
-class StackSamplerLoop {
+// The sampler loop as seen by ProfilingSession. Tests provide their own implementation.
+class IStackSamplerLoop {
+ public:
+  virtual ~IStackSamplerLoop() = default;
+
+  virtual bool Start() = 0;
+  virtual void Stop() = 0;
+};
+
+class StackSamplerLoop : public IStackSamplerLoop {
  public:
   StackSamplerLoop(
       Configuration* pConfiguration,
@@ -31,13 +40,19 @@ class StackSamplerLoop {
       IRumViewContextProvider* pRumViewContextProvider = nullptr,
       IViewVitalsAccumulator* pViewVitalsAccumulator = nullptr
   );
-  ~StackSamplerLoop();
+  ~StackSamplerLoop() override;
 
   // One instance runs at most once: each profiling session creates its own loop.
   // Start() is ignored while running and after Stop(). Stop() may be called any
   // number of times, before Start(), while running, and from the destructor.
-  void Start();
-  void Stop();
+  //
+  // Start() returns false when the loop cannot run: after Stop(), or without a stop
+  // event. It returns true when the loop runs, including when it was already running,
+  // and when neither CPU nor walltime profiling is enabled, since nothing has to be
+  // sampled. It throws like the std::thread constructor when the thread cannot be
+  // created.
+  bool Start() override;
+  void Stop() override;
 
  private:
   friend class StackSamplerLoopTests;

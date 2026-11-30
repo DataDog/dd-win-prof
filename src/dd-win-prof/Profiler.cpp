@@ -8,6 +8,8 @@
 #include <type_traits>
 
 #include "Log.h"
+#include "ProfileExporter.h"
+#include "ProfilingConstants.h"
 #include "pch.h"
 
 Profiler* Profiler::_this = nullptr;

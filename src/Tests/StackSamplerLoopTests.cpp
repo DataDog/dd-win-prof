@@ -219,17 +219,17 @@ TEST_F(StackSamplerLoopTests, NewLoopSamplesAfterPreviousLoopIsDestroyed) {
 
 TEST_F(StackSamplerLoopTests, StartAfterStopIsIgnored) {
   auto loop = CreateLoop(kFastPeriod);
-  loop->Start();
+  ASSERT_TRUE(loop->Start());
   ASSERT_TRUE(WaitForSamples()) << "loop did not sample";
   loop->Stop();
   DrainSamples();
 
-  loop->Start();
+  EXPECT_FALSE(loop->Start());
   EXPECT_FALSE(IsRunning(*loop));
 
   auto neverStarted = CreateLoop(kFastPeriod);
   neverStarted->Stop();
-  neverStarted->Start();
+  EXPECT_FALSE(neverStarted->Start());
   EXPECT_FALSE(IsRunning(*neverStarted));
 
   EXPECT_EQ(DrainSamples(), 0u);
@@ -266,11 +266,11 @@ TEST_F(StackSamplerLoopTests, StopIsIdempotentInEveryState) {
 TEST_F(StackSamplerLoopTests, StartWhileRunningKeepsCurrentRun) {
   auto loop = CreateLoop(kNeverElapsingPeriod);
 
-  loop->Start();
+  ASSERT_TRUE(loop->Start());
   ScopedHandle hLoopThread = DuplicateLoopThreadHandle(*loop);
   ASSERT_TRUE(hLoopThread.IsValid());
 
-  loop->Start();
+  EXPECT_TRUE(loop->Start());
   ScopedHandle hCurrentLoopThread = DuplicateLoopThreadHandle(*loop);
   ASSERT_TRUE(hCurrentLoopThread.IsValid());
   EXPECT_EQ(::GetThreadId(hCurrentLoopThread), ::GetThreadId(hLoopThread));
@@ -309,6 +309,16 @@ TEST_F(StackSamplerLoopTests, NoSampleIsTakenAfterStopRequest) {
     RunWalltimeIteration(*loop);
   }
   EXPECT_EQ(DrainSamples(), 0u);
+}
+
+TEST_F(StackSamplerLoopTests, StartWithNothingToSampleSucceedsWithoutThread) {
+  auto loop = std::make_unique<StackSamplerLoop>(
+      &_configuration, &_threadList, nullptr, nullptr
+  );
+
+  EXPECT_TRUE(loop->Start());
+  EXPECT_FALSE(IsRunning(*loop));
+  loop->Stop();
 }
 
 TEST_F(StackSamplerLoopTests, DestructionWithoutStartIsSafe) {

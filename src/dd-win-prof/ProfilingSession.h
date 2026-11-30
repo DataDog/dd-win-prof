@@ -4,21 +4,59 @@
 
 #pragma once
 
-#include <functional>
 #include <memory>
+#include <span>
 
 #include "Configuration.h"
-#include "CpuTimeProvider.h"
-#include "ProfileExporter.h"
-#include "RumContext.h"
-#include "SamplesCollector.h"
-#include "StackSamplerLoop.h"
-#include "ThreadList.h"
-#include "UiHangDetector.h"
-#include "UiHangProvider.h"
-#include "WalltimeProvider.h"
+#include "SampleValueType.h"
 #include "dd-win-prof.h"
+#include "internal/dd-win-rum-private.h"
 #include "pch.h"
+
+class CpuTimeProvider;
+class IProfileExporter;
+class IRumRecordProvider;
+class IRumViewContextProvider;
+class ISamplesCollector;
+class IStackSamplerLoop;
+class IUiHangDetector;
+class IViewVitalsAccumulator;
+class ThreadList;
+class UiHangProvider;
+class WallTimeProvider;
+
+// Creates the components of a session. Each method returns a new component or throws:
+// it never returns nullptr. Tests provide their own implementation to observe the
+// calls and inject failures.
+class ISessionComponentFactory {
+ public:
+  virtual std::unique_ptr<IProfileExporter> CreateExporter(
+      Configuration* pConfiguration,
+      std::span<const SampleValueType> sampleTypeDefinitions,
+      IRumRecordProvider* pRumRecordProvider,
+      ProfilingDataCallback callback,
+      void* callbackUserData
+  ) = 0;
+  virtual std::unique_ptr<ISamplesCollector> CreateCollector(
+      Configuration* pConfiguration, IProfileExporter* pExporter
+  ) = 0;
+  virtual std::unique_ptr<IStackSamplerLoop> CreateSampler(
+      Configuration* pConfiguration,
+      ThreadList* pThreadList,
+      CpuTimeProvider* pCpuTimeProvider,
+      WallTimeProvider* pWallTimeProvider,
+      IRumViewContextProvider* pRumViewContextProvider,
+      IViewVitalsAccumulator* pViewVitalsAccumulator
+  ) = 0;
+  virtual std::unique_ptr<IUiHangDetector> CreateUiHangDetector(
+      UINT hangProbeMessageId,
+      UiHangProvider* pHangProvider,
+      IRumViewContextProvider* pRumViewContextProvider
+  ) = 0;
+
+ protected:
+  ~ISessionComponentFactory() = default;
+};
 
 // The mutable resources of one profiling run: one session per successful Start, stopped
 // and destroyed by Stop, never reused.
@@ -48,38 +86,12 @@ class ProfilingSession {
     IViewVitalsAccumulator* viewVitalsAccumulator = nullptr;
   };
 
-  // Start steps, then teardown steps, in their order.
-  enum class Step {
-    CreateProviders,
-    InitializeExporter,
-    CreateCollector,
-    CreateSampler,
-    StartCollector,
-    StartSampler,
-    StopDetector,
-    StopSampler,
-    StopCollector,
-    ReleaseExporter,
-    ReleaseProviders,
-  };
-
-  // Test seams for failure and ordering tests.
-  struct Hooks {
-    // called before each start step: returning true fails that step
-    std::function<bool(Step)> failStep;
-    // called after each completed step
-    std::function<void(Step)> onStep;
-    // creates the collector workers
-    SamplesCollector::ThreadFactory collectorThreadFactory;
-  };
-
   ProfilingSession(
       uint64_t id,
       const Configuration& configuration,
       ProfilingDataCallback callback,
       void* callbackUserData,
-      ProcessServices services,
-      Hooks hooks = {}
+      ProcessServices services
   );
   ~ProfilingSession();
   ProfilingSession(const ProfilingSession&) = delete;
@@ -97,13 +109,29 @@ class ProfilingSession {
   bool IsRunning() const { return _isRunning; }
 
  private:
+  friend class ProfilingSessionTests;
+
+  ProfilingSession(
+      uint64_t id,
+      const Configuration& configuration,
+      ProfilingDataCallback callback,
+      void* callbackUserData,
+      ProcessServices services,
+      ISessionComponentFactory& factory
+  );
+
+  // How TearDown releases the collector and the exporter.
+  enum class Release {
+    Rollback,                 // discard the samples, join the workers
+    RollbackUnderLoaderLock,  // discard the samples, detach workers that never ran
+    Stop,                     // final export, then exporter cleanup
+    ShutdownStop,             // no final export, cleanup that skips the exporter
+  };
+
   bool Prepare();
-  bool Activate();
-  bool IsFailureInjected(Step step) const;
-  void OnStep(Step step) const;
-  // Releases the components in reverse start order. finalExport: collect the remaining
-  // samples and run the final export; otherwise they are discarded (rollback).
-  void TearDown(bool finalExport, bool shutdownOngoing);
+  bool Activate(bool underLoaderLock);
+  // Releases the components in reverse start order.
+  void TearDown(Release release);
 
   const uint64_t _id;
   // never changed: not const only because the components take a mutable pointer
@@ -111,17 +139,16 @@ class ProfilingSession {
   const ProfilingDataCallback _callback;
   void* const _callbackUserData;
   const ProcessServices _services;
-  const Hooks _hooks;
+  ISessionComponentFactory& _factory;
   bool _hasStarted = false;
   bool _isRunning = false;
-  bool _underLoaderLock = false;
 
   // declared in start order, so that even the implicit destruction is reversed
   std::unique_ptr<CpuTimeProvider> _pCpuTimeProvider;
   std::unique_ptr<WallTimeProvider> _pWallTimeProvider;
   std::unique_ptr<UiHangProvider> _pUiHangProvider;
-  std::unique_ptr<ProfileExporter> _pProfileExporter;
-  std::unique_ptr<SamplesCollector> _pSamplesCollector;
-  std::unique_ptr<StackSamplerLoop> _pStackSamplerLoop;
-  std::unique_ptr<UiHangDetector> _pUiHangDetector;
+  std::unique_ptr<IProfileExporter> _pProfileExporter;
+  std::unique_ptr<ISamplesCollector> _pSamplesCollector;
+  std::unique_ptr<IStackSamplerLoop> _pStackSamplerLoop;
+  std::unique_ptr<IUiHangDetector> _pUiHangDetector;
 };
