@@ -69,6 +69,8 @@ $windowStart = [math]::Max($WarmupSessions, [math]::Min([math]::Floor($Sessions 
 if (-not $OutputRoot) {
     $OutputRoot = Join-Path $env:TEMP "dd-restart-soak"
 }
+# UIApp runs from its own folder: give it absolute paths.
+$OutputRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputRoot)
 $runDir = Join-Path $OutputRoot (Get-Date -Format 'yyyyMMdd_HHmmss')
 $pprofDir = Join-Path $runDir "pprof"
 $logDir = Join-Path $runDir "logs"
