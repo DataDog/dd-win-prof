@@ -14,6 +14,8 @@
 #      and no ordinary wait sample overlaps a detected hang
 #   5. Invalid start/monitor/stop combinations are rejected with warnings
 #   6. Each lifecycle session's pair carries its own RUM view
+# If UIApp does not exit in time, a full dump and, when cdb is installed, the
+# stacks of all its threads are saved in the case folder before it is killed.
 #
 # Prerequisites:
 #   - UIApp.exe built (Debug or Release):
@@ -99,6 +101,63 @@ function Invoke-Validator(
     return $code
 }
 
+# Before a timed-out UIApp is killed: writes a full dump to <caseRoot>\UIApp.dmp
+# and, when cdb is installed, prints every thread's stack (also saved to
+# <caseRoot>\stacks.txt) so the hang can be diagnosed from the CI log alone.
+function Save-HungProcessDiagnostics(
+    [System.Diagnostics.Process]$proc,
+    [string]$caseRoot
+) {
+    if (-not ("UiHangTest.DumpWriter" -as [type])) {
+        Add-Type -Namespace UiHangTest -Name DumpWriter -MemberDefinition @'
+[DllImport("dbghelp.dll", SetLastError = true)]
+public static extern bool MiniDumpWriteDump(
+    IntPtr hProcess, uint processId, Microsoft.Win32.SafeHandles.SafeFileHandle hFile,
+    uint dumpType, IntPtr exceptionParam, IntPtr userStreamParam, IntPtr callbackParam);
+'@
+    }
+
+    $dumpPath = Join-Path $caseRoot "UIApp.dmp"
+    # MiniDumpWithFullMemory | MiniDumpWithHandleData | MiniDumpWithUnloadedModules
+    # | MiniDumpWithThreadInfo
+    $dumpType = 0x2 -bor 0x4 -bor 0x20 -bor 0x1000
+    $file = [System.IO.File]::Create($dumpPath)
+    try {
+        $written = [UiHangTest.DumpWriter]::MiniDumpWriteDump(
+            $proc.Handle, [uint32]$proc.Id, $file.SafeFileHandle, $dumpType,
+            [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero
+        )
+        $dumpError = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    } finally {
+        $file.Dispose()
+    }
+    if ($written) {
+        Write-Host "    Dump written: $dumpPath" -ForegroundColor Yellow
+    } else {
+        Write-Host "    WARN: MiniDumpWriteDump failed (error $dumpError)" -ForegroundColor Yellow
+    }
+
+    $cdb = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\Debuggers\x64\cdb.exe"
+    if (-not (Test-Path $cdb)) {
+        Write-Host "    cdb not found; no stacks printed" -ForegroundColor Yellow
+        return
+    }
+    $stacksPath = Join-Path $caseRoot "stacks.txt"
+    $symbolPath = "$(Split-Path -Parent $uiApp);srv*$env:TEMP\symbols*https://msdl.microsoft.com/download/symbols"
+    # Non-invasive attach: the process is left as is and killed afterwards.
+    $cdbProc = Start-Process -FilePath $cdb -NoNewWindow -PassThru `
+        -RedirectStandardOutput $stacksPath `
+        -ArgumentList @("-pv", "-p", "$($proc.Id)", "-y", "`"$symbolPath`"", "-c", "`"~* kn 50; qd`"")
+    if (-not $cdbProc.WaitForExit(180000)) {
+        try { $cdbProc.Kill() } catch {}
+        Write-Host "    WARN: cdb did not finish within 180s" -ForegroundColor Yellow
+    }
+    if (Test-Path $stacksPath) {
+        Write-Host "    Thread stacks of the hung UIApp:" -ForegroundColor Yellow
+        Get-Content $stacksPath | ForEach-Object { Write-Host "      $_" }
+    }
+}
+
 $cases = @(
     [pscustomobject]@{ Name = "sleep";     Kind = "sleep"; Cycles = $Cycles; Sessions = 1; Lifecycle = $false; Views = @() },
     [pscustomobject]@{ Name = "wait";      Kind = "wait";  Cycles = $Cycles; Sessions = 1; Lifecycle = $false; Views = @() },
@@ -173,6 +232,9 @@ foreach ($case in $cases) {
     $proc = [System.Diagnostics.Process]::Start($psi)
     $exited = $proc.WaitForExit($processTimeoutMs)
     if (-not $exited) {
+        try { Save-HungProcessDiagnostics $proc $caseRoot } catch {
+            Write-Host "    WARN: could not capture hang diagnostics: $_" -ForegroundColor Yellow
+        }
         try { $proc.Kill() } catch {}
         Assert $false "[$caseName] UIApp exited within ${processTimeoutMs}ms (timed out)"
         continue
