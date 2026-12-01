@@ -101,11 +101,17 @@ active at Stop gets no end sample, that the stale probe does not end the next
 session's hang, and that the next session emits wait samples before its first
 hang (no hang marker carried over). A session whose hang active at Stop got no
 start sample is tolerated and counted in the output
-([PROF-16968](https://datadoghq.atlassian.net/browse/PROF-16968)). After warm-up, the thread count, handle count
-and private memory measured after each Stop must show no sustained growth: the
-lowest value of the last quarter of sessions may exceed the lowest value of the
-first quarter by at most 4 threads, 16 handles and 1 MB. A failure names the
-session and the category. CI runs 50 sessions in Release (about 1 minute).
+([PROF-16968](https://datadoghq.atlassian.net/browse/PROF-16968)).
+
+The thread count, handle count and private memory measured after each Stop must
+show no sustained growth over the second half of the sessions (the last 40 after
+warm-up in short runs). The lowest value of the window's second half may exceed
+the lowest value of its first half by at most 4 threads, 16 handles and 1 MB. On
+windows of at least 200 sessions, the slope of the lowest values of 8 blocks must
+also stay under 0.02 threads, 0.02 handles and 512 bytes per session: the
+`GetNativeThreadName` leak (3 x 146 bytes per session) gave 759 bytes per session,
+fixed runs 149 to 361. A failure names the session or the window and the category.
+CI runs 50 sessions in Release (about 1 minute).
 
 ```powershell
 pwsh .\test_restart_soak.ps1 -Config Release
