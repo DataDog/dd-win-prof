@@ -53,8 +53,16 @@ bool StackFrameCollector::CaptureStack(
   if (pThreadTib != nullptr) {
     // A thread that maps or unmaps a module can hold the lock taken by
     // RtlLookupFunctionEntry(): unwinding it while it is suspended would deadlock.
+    // Only its current frame is kept, followed by the truncation marker.
     if (IsLoaderThread(pThreadTib)) {
-      return false;
+      if (maxFramesCount < 2) {
+        return false;
+      }
+      pFrames[0] = seedContext.Rip;
+      pFrames[1] = 0;
+      framesCount = 2;
+      isTruncated = true;
+      return true;
     }
     stackBase = reinterpret_cast<DWORD64>(pThreadTib->StackBase);
     stackLimit = reinterpret_cast<DWORD64>(pThreadTib->StackLimit);

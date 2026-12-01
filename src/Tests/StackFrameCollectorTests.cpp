@@ -41,27 +41,37 @@ VOID CALLBACK OnDllNotification(ULONG reason, const void*, PVOID context) {
   }
 }
 
-bool CaptureSuspendedStack(
+struct CaptureResult {
+  bool isCaptured = false;
+  uint16_t framesCount = 0;
+  bool isTruncated = false;
+};
+
+CaptureResult CaptureSuspendedStack(
     StackFrameCollector& collector, std::shared_ptr<ThreadInfo>& pThreadInfo
 ) {
+  CaptureResult result;
   CONTEXT seedContext;
   if (!collector.TrySuspendThread(pThreadInfo, seedContext)) {
-    return false;
+    return result;
   }
   uint64_t frames[64];
-  uint16_t framesCount = 64;
-  bool isTruncated = false;
-  bool isCaptured = collector.CaptureStack(
-      pThreadInfo->GetOsThreadHandle(), seedContext, frames, framesCount, isTruncated
+  result.framesCount = 64;
+  result.isCaptured = collector.CaptureStack(
+      pThreadInfo->GetOsThreadHandle(),
+      seedContext,
+      frames,
+      result.framesCount,
+      result.isTruncated
   );
   ::ResumeThread(pThreadInfo->GetOsThreadHandle());
-  return isCaptured;
+  return result;
 }
 }  // namespace
 
 // Unwinding a suspended thread that runs the loader can wait forever for a loader
-// lock it holds, so its stack is not captured.
-TEST(StackFrameCollectorTests, StackOfThreadInLoaderIsNotCaptured) {
+// lock it holds, so only its current frame is captured.
+TEST(StackFrameCollectorTests, StackOfThreadInLoaderIsNotUnwound) {
   ASSERT_EQ(::GetModuleHandleW(kModuleName), nullptr);
   HMODULE hNtdll = ::GetModuleHandleW(L"ntdll.dll");
   auto registerNotification = reinterpret_cast<LdrRegisterDllNotification_t>(
@@ -101,11 +111,17 @@ TEST(StackFrameCollectorTests, StackOfThreadInLoaderIsNotCaptured) {
 
   bool isInLoader =
       (::WaitForSingleObject(state.inLoader, kTimeoutMs) == WAIT_OBJECT_0);
-  bool isCapturedInLoader = isInLoader && CaptureSuspendedStack(collector, pThreadInfo);
+  CaptureResult inLoader;
+  if (isInLoader) {
+    inLoader = CaptureSuspendedStack(collector, pThreadInfo);
+  }
   ::SetEvent(state.leaveLoader);
 
   bool isLoaded = (::WaitForSingleObject(state.loaded, kTimeoutMs) == WAIT_OBJECT_0);
-  bool isCapturedAfterLoad = isLoaded && CaptureSuspendedStack(collector, pThreadInfo);
+  CaptureResult afterLoad;
+  if (isLoaded) {
+    afterLoad = CaptureSuspendedStack(collector, pThreadInfo);
+  }
   ::SetEvent(state.exit);
   loaderThread.join();
 
@@ -114,8 +130,14 @@ TEST(StackFrameCollectorTests, StackOfThreadInLoaderIsNotCaptured) {
     ::FreeLibrary(hModule);
   }
 
+  // the current frame, then the truncation marker
   ASSERT_TRUE(isInLoader);
-  EXPECT_FALSE(isCapturedInLoader);
+  EXPECT_TRUE(inLoader.isCaptured);
+  EXPECT_EQ(inLoader.framesCount, 2);
+  EXPECT_TRUE(inLoader.isTruncated);
+
   ASSERT_TRUE(isLoaded);
-  EXPECT_TRUE(isCapturedAfterLoad);
+  EXPECT_TRUE(afterLoad.isCaptured);
+  EXPECT_GT(afterLoad.framesCount, 2);
+  EXPECT_FALSE(afterLoad.isTruncated);
 }
