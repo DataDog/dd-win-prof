@@ -91,6 +91,7 @@ function Invoke-Validator(
     }
     $output = & {
         $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = 1
         if ($pythonCmd -eq "py -3") {
             & py -3 @validatorArgs 2>&1
         } else {

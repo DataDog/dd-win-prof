@@ -17,6 +17,7 @@
 #include "Configuration.h"
 #include "EnvironmentVariables.h"
 #include "LibDatadogHelper.h"
+#include "LocalHttpServer.h"
 #include "ProfileExporter.h"
 #include "Profiler.h"
 #include "internal/dd-win-rum-private.h"
@@ -360,6 +361,25 @@ TEST_F(ProfilingDataCallbackTests, RegisterAndUnregisterCallback) {
   EXPECT_TRUE(SetupProfilingDataCallback(nullptr, nullptr));
   EXPECT_FALSE(profiler->GetProfilingDataCallback());
   EXPECT_EQ(profiler->GetDeliveryMode(), ProfileDeliveryMode::Http);
+}
+
+TEST_F(ProfilingDataCallbackTests, StartAndStopWithoutSetupUsesEnvVarConfiguration) {
+  LocalHttpServer server;
+  ScopedEnvironment agentUrl(EnvironmentVariables::AgentUrl, server.Url());
+  ScopedEnvironment service(EnvironmentVariables::ServiceName, "env-only-service");
+  ScopedEnvironment enabled(EnvironmentVariables::ProfilerEnabled, "1");
+  ScopedEnvironment exportEnabled(EnvironmentVariables::ExportEnabled, "1");
+  ScopedEnvironment apiKey(EnvironmentVariables::ApiKey, "");
+
+  // Simulate the Configuration constructed from environment variables at DLL load,
+  // then start and stop without calling SetupProfiler().
+  *Profiler::GetConfiguration() = Configuration();
+
+  ASSERT_TRUE(StartProfiler());
+  StopProfiler();
+
+  EXPECT_EQ(server.Error(), "");
+  EXPECT_EQ(server.Requests().size(), 1u);
 }
 
 TEST_F(ProfilingDataCallbackTests, NullCallbackWithContextPreservesRegistration) {

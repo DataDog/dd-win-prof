@@ -277,3 +277,75 @@ TEST_F(SamplesCollectorTests, DestructionJoinsWorkersWithoutFinalExport) {
   EXPECT_EQ(runningWorkers, 0);
   EXPECT_EQ(_callbackCounts.calls, 0);
 }
+
+TEST_F(SamplesCollectorTests, SecondWorkerNonStandardExceptionRollsBackFirstWorker) {
+  int createCalls = 0;
+  std::promise<void> firstWorkerStarted;
+  SamplesCollector::ThreadFactory threadFactory = [&](std::function<void()> routine) {
+    if (++createCalls == 2) {
+      throw 42;
+    }
+    std::thread thread([&, routine = std::move(routine)] {
+      firstWorkerStarted.set_value();
+      routine();
+    });
+    firstWorkerStarted.get_future().wait();
+    return thread;
+  };
+
+  CountingProvider provider;
+  SamplesCollector collector(
+      &_configuration, _exporter.get(), std::move(threadFactory)
+  );
+  collector.Register(&provider);
+
+  EXPECT_FALSE(collector.Start());
+  EXPECT_FALSE(HasJoinableThread(collector));
+  EXPECT_EQ(provider.moveCalls, 0);
+  EXPECT_EQ(_callbackCounts.calls, 0);
+}
+
+TEST_F(SamplesCollectorTests, AbortAfterStartJoinsWorkersWithoutExport) {
+  std::atomic<int> runningWorkers{0};
+  CountingProvider provider;
+  {
+    SamplesCollector collector(
+        &_configuration, _exporter.get(), [&](std::function<void()> routine) {
+          return std::thread([&, routine = std::move(routine)] {
+            ++runningWorkers;
+            routine();
+            --runningWorkers;
+          });
+        }
+    );
+    collector.Register(&provider);
+
+    ASSERT_TRUE(collector.Start());
+    collector.Abort();
+    EXPECT_FALSE(HasJoinableThread(collector));
+    EXPECT_EQ(runningWorkers, 0);
+    EXPECT_EQ(_callbackCounts.calls, 0);
+
+    // Repeated Abort(), Stop(), Start(), and destruction are all no-ops without export.
+    const int moveCallsAfterAbort = provider.moveCalls;
+    collector.Abort();
+    EXPECT_EQ(collector.Stop(), std::nullopt);
+    EXPECT_FALSE(collector.Start());
+    EXPECT_EQ(provider.moveCalls, moveCallsAfterAbort);
+    EXPECT_EQ(_callbackCounts.calls, 0);
+  }
+  EXPECT_EQ(_callbackCounts.calls, 0);
+}
+
+TEST_F(SamplesCollectorTests, AbortBeforeStartPreventsStart) {
+  CountingProvider provider;
+  SamplesCollector collector(&_configuration, _exporter.get());
+  collector.Register(&provider);
+
+  collector.Abort();
+  EXPECT_FALSE(collector.Start());
+  EXPECT_EQ(collector.Stop(), std::nullopt);
+  EXPECT_FALSE(HasJoinableThread(collector));
+  EXPECT_EQ(provider.moveCalls, 0);
+  EXPECT_EQ(_callbackCounts.calls, 0);
+}

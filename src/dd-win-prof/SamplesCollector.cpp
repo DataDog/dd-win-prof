@@ -45,6 +45,12 @@ bool SamplesCollector::Start() {
 
   // workers block in their first wait until both are created
   std::unique_lock startupLock(_stopMutex);
+  auto rollback = [&] {
+    // roll back without collecting or exporting
+    _isStopRequested = true;
+    startupLock.unlock();
+    StopWorkers();
+  };
   try {
     _workerThread = _threadFactory([this] {
       OpSysTools::SetNativeThreadName(WorkerThreadName);
@@ -60,11 +66,12 @@ bool SamplesCollector::Start() {
       }
     });
   } catch (const std::exception& error) {
+    rollback();
     Log::Error("Failed to create a SamplesCollector thread: ", error.what());
-    // roll back without collecting or exporting
-    _isStopRequested = true;
-    startupLock.unlock();
-    StopWorkers();
+    return false;
+  } catch (...) {
+    rollback();
+    Log::Error("Failed to create a SamplesCollector thread: non-standard exception.");
     return false;
   }
   _isRunning = true;
