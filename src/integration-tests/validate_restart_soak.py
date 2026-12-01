@@ -11,7 +11,7 @@ session queued before a Sleep hang. For each session, on the UIApp_Main thread:
   * UIHang samples alternate true/false and end with a true: the hang active at
     Stop gets no end sample (a missing start sample for it is tolerated and
     counted, see PROF-16968);
-  * from the second session: the first hang is detected before the block is
+  * from the second session: the first hang starts before the block is
     released, and it ends only after the Sleep hang: the stale probe of the
     previous session did not acknowledge this session;
   * from the second session: an ordinary wait sample precedes that first hang:
@@ -71,10 +71,12 @@ def validate_session(pprof_dir, row):
     if not 0 < release_ns < sleep_end_ns:
         raise ValidationError(f"session {session}: the Sleep hang did not end in time")
     first_hang = events[0]
-    if not first_hang.timestamp_ns < release_ns:
+    # A start sample is emitted at detection, which a slow watchdog start can push
+    # past the release: its ui-hang-time goes back to when the hang started.
+    if not first_hang.timestamp_ns - first_hang.values["ui-hang-time"] < release_ns:
         raise ValidationError(
-            f"session {session}: the hang left by the previous session was not "
-            f"detected before its release"
+            f"session {session}: the hang left by the previous session did not "
+            f"start before its release"
         )
     if len(events) < 2 or events[1].timestamp_ns < sleep_end_ns:
         raise ValidationError(
