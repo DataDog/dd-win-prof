@@ -43,7 +43,10 @@ def validate_session(pprof_dir, row):
     )
     observed = [s.label("UIHang") for s in events]
     pairs, active = divmod(len(observed), 2)
-    if not observed or observed != ["true", "false"] * pairs + ["true"] * active:
+    # Session 1 may have no hang at all if the start sample of its only hang is missing.
+    if (not observed and session != 1) or (
+        observed != ["true", "false"] * pairs + ["true"] * active
+    ):
         raise ValidationError(
             f"session {session}: expected alternating hangs, got {observed}"
         )
