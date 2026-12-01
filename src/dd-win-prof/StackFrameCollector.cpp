@@ -6,9 +6,6 @@
 
 #include "pch.h"
 
-StackFrameCollector::NtQueryInformationThreadDelegate_t
-    StackFrameCollector::s_ntQueryInformationThreadDelegate = nullptr;
-
 StackFrameCollector::StackFrameCollector() {}
 
 StackFrameCollector::~StackFrameCollector() {}
@@ -217,30 +214,13 @@ bool StackFrameCollector::TryGetThreadStackBoundaries(
     HANDLE threadHandle, DWORD64* pStackLimit, DWORD64* pStackBase
 ) {
   *pStackLimit = *pStackBase = 0;
-  NtQueryInformationThreadDelegate_t ntQueryInformationThreadDelegate =
-      s_ntQueryInformationThreadDelegate;
-  if (nullptr == ntQueryInformationThreadDelegate) {
-    HMODULE moduleHandle = ::GetModuleHandleW(L"ntdll.dll");
-    if (NULL == moduleHandle) {
-      moduleHandle = ::LoadLibraryW(L"ntdll.dll");
-    }
 
-    if (NULL != moduleHandle) {
-      ntQueryInformationThreadDelegate =
-          reinterpret_cast<NtQueryInformationThreadDelegate_t>(
-              GetProcAddress(moduleHandle, "NtQueryInformationThread")
-          );
-      s_ntQueryInformationThreadDelegate = ntQueryInformationThreadDelegate;
-    }
-  }
-  if (nullptr == ntQueryInformationThreadDelegate) {
-    return false;
-  }
-
+  // Called while the target thread is suspended: a loader function such as
+  // GetModuleHandle() here would deadlock if the thread holds a loader lock.
   THREAD_BASIC_INFORMATION threadBasicInfo;
   ULONG threadInfoResultSize;
   bool hasThreadInfo =
-      (0 == ntQueryInformationThreadDelegate(
+      (0 == ::NtQueryInformationThread(
                 threadHandle,
                 ThreadInfoClass_ThreadBasicInformation,
                 &threadBasicInfo,

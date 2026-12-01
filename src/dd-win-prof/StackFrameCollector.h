@@ -50,15 +50,4 @@ class StackFrameCollector {
   bool ValidatePointerInStack(
       DWORD64 pointerValue, DWORD64 stackLimit, DWORD64 stackBase
   );
-
- private:
-  // Function pointer for NtQueryInformationThread
-  typedef NTSTATUS(__stdcall* NtQueryInformationThreadDelegate_t)(
-      HANDLE ThreadHandle,
-      THREADINFOCLASS ThreadInformationClass,
-      PVOID ThreadInformation,
-      ULONG ThreadInformationLength,
-      PULONG ReturnLength
-  );
-  static NtQueryInformationThreadDelegate_t s_ntQueryInformationThreadDelegate;
 };
