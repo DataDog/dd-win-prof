@@ -31,14 +31,21 @@ The Runner's `--url` flag also takes a site name despite its name. See the
 
 ## Repeated setup calls
 
-Each `SetupProfiler()` call replaces the previous configuration: it starts from
-defaults and the current environment (unless `noEnvVars=true`), then applies the
-supplied overrides. Omitted fields do not retain previous API overrides.
+Each successful `SetupProfiler()` call replaces the previous configuration: it
+starts from defaults and the current environment (unless `noEnvVars=true`), then
+applies the supplied overrides. Validation happens before commit, so a failed
+call preserves the previous configuration. Omitted fields do not retain previous
+API overrides after a successful setup.
 For example, after setting `serviceVersion` to `"1.2.3"`, a later setup that omits
 it uses the current `DD_VERSION` value or the default, not `"1.2.3"`.
 
 `StopProfiler()` preserves configuration for a later `StartProfiler()` call
-without another setup.
+without another setup. Setup is rejected while profiling runs; concurrent
+lifecycle calls are serialized.
+
+If an SDK callback was registered before code-only setup, HTTP credentials may
+be omitted. Unregistering that callback restores HTTP delivery, so
+`StartProfiler()` then fails until a setup supplies the required credentials.
 
 ## Logging and local profiles
 

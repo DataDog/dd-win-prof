@@ -24,14 +24,14 @@ Replace `Debug` with `Release` for a Release run. CMake copies its required
 
 | File | Description |
 |------|-------------|
-| `ConfigurationTests.cpp` | `Configuration` class defaults, env var handling, `ResetToDefaults`, `InitializeConfiguration`, `noEnvVars` mode, `ProfilerConfig` zero-init defaults |
-| `ProfilingDataCallbackTests.cpp` | SDK callback registration and delivery, atomic setup commit, lifecycle serialization, lifecycle and registration calls rejected from the callback, encoding errors |
+| `ConfigurationTests.cpp` | Defaults, environment handling, `Configuration::Create` validation, `ResetToDefaults`, `noEnvVars` mode, and zero-init defaults |
+| `ProfilingDataCallbackTests.cpp` | C callback registration, caller-owned context and borrowed bytes, atomic setup commit, lifecycle serialization and callback reentrancy rejection, error recovery, and final delivery |
 | `ProfileExporterTests.cpp` | `ProfileExporter` initialization (including failure, rollback and retry), tag preparation, defaults-only and API-overridden configs, HTTP delivery, exactly-once final export and its statuses, `SamplesCollector::Stop` final status |
 | `PprofAggregatorTests.cpp` | libdatadog pprof aggregation, custom sample types, reset behavior, periods, and profile serialization |
 | `CpuOverlapTests.cpp` | CPU interval overlap calculations and sub-millisecond precision |
 | `UiHangProfileTests.cpp` | UI-hang duration values, phase context, callback/HTTP serialization, and isolation across flushes |
 | `ProfilerShutdownTests.cpp` | Process termination skips cleanup even when the profiler lock is held |
-| `ProfilingDataCallbackTests.cpp` | C callback registration and caller-owned context, borrowed profile bytes, error recovery, and final delivery |
+| `ProfilingSessionTests.cpp` | Per-run ownership, startup rollback, reverse-order teardown, final export, and isolation across sessions |
 | `ProfilingErrorMessageTests.cpp` | Static error descriptions and unknown-code fallback |
 | `ThreadListTests.cpp` | Thread registration, iteration, removal, and sampling-state reset |
 | `SymbolicationTests.cpp` | Call stack symbolization and function name resolution |
@@ -41,6 +41,7 @@ Replace `Debug` with `Release` for a Release run. CMake copies its required
 | `StackSamplerLoopTests.cpp` | `StackSamplerLoop` one-shot runs, fresh loop per session, immediate wake-up on `Stop`, repeated `Stop`, no sample after a stop request, and destruction |
 | `RumContextTests.cpp` | RUM context structs, `Profiler` RUM state management, `Sample` view context, `ProfileExporter` RUM tags/labels |
 | `UiHangDetectorLifetimeTests.cpp` | `UiHangDetector` activation rollback and retry for each stage, active-instance lifetime, teardown order, and hook callback or probe post racing `Stop`/destruction, driven through a fake runtime |
+| `UiHangDetectorSessionTests.cpp` | Session-tagged probes, stale-probe rejection after restart, hang recovery, and active-hang cleanup at stop |
 
 ## Integration Tests
 

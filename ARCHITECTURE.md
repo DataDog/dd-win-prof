@@ -30,6 +30,7 @@ This is a Windows native profiler that samples CPU and wall time and exports pro
 - Exports `SetupProfilingDataCallback()` for SDK-managed profile delivery
 - Exports `SetRumSession()` and `SetRumView()` for fine-grained RUM context management
 - Pass `nullptr` to `SetRumSession()` to end the current session
+- RUM updates modify process-scoped state under a dedicated mutex, without accessing the active exporter; exporters consume timeline records through `IRumRecordProvider`
 
 ### Core Profiler Management
 
@@ -106,6 +107,8 @@ This is a Windows native profiler that samples CPU and wall time and exports pro
 - Publishes the active detector only after activation succeeds; failures roll back resources so activation can be retried
 - Stops the watchdog and removes the hook before clearing the active detector, waiting for an in-flight hook notification before teardown completes
 - Each profiling session uses a new detector; monitoring must be registered again after a restart
+- Probes carry the session ID, so queued messages from a previous session cannot acknowledge a new probe
+- Stopping during a hang clears the thread's hang marker without synthesizing a recovery sample
 
 **`UiHangProvider.cpp/.h`** - UI-hang duration samples
 - Defines "ui-hang-time" (nanoseconds), separate from CPU, wall-time, and wait-time
