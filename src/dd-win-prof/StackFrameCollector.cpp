@@ -4,6 +4,7 @@
 
 #include "StackFrameCollector.h"
 
+#include "OsSpecificApi.h"
 #include "pch.h"
 
 namespace {
@@ -246,10 +247,13 @@ typedef struct _THREAD_BASIC_INFORMATION {
 const NT_TIB* StackFrameCollector::GetThreadTib(HANDLE threadHandle) {
   // Called while the target thread is suspended: a loader function such as
   // GetModuleHandle() here would deadlock if the thread holds a loader lock.
+  if (OsSpecificApi::NtQueryInformationThread == nullptr) {
+    return nullptr;
+  }
   THREAD_BASIC_INFORMATION threadBasicInfo;
   ULONG threadInfoResultSize;
   bool hasThreadInfo =
-      (0 == ::NtQueryInformationThread(
+      (0 == OsSpecificApi::NtQueryInformationThread(
                 threadHandle,
                 ThreadInfoClass_ThreadBasicInformation,
                 &threadBasicInfo,

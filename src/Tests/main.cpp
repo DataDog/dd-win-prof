@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "../dd-win-prof/OsSpecificApi.h"
 #include "pch.h"
 
 int main(int argc, char** argv) {
@@ -33,6 +34,9 @@ int main(int argc, char** argv) {
   int new_argc = static_cast<int>(new_argv.size());
   new_argv.push_back(nullptr);
   ::testing::InitGoogleTest(&new_argc, const_cast<char**>(new_argv.data()));
+
+  // StartProfiler() resolves them; the tests also run the sampling code without it
+  OsSpecificApi::InitializeNtDllFunctions();
 
   std::cout << "==================================================" << std::endl;
   std::cout << "  Symbolication Test Suite - Google Test Runner  " << std::endl;

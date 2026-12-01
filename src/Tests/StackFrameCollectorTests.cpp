@@ -8,6 +8,7 @@
 #include <memory>
 #include <thread>
 
+#include "../dd-win-prof/OsSpecificApi.h"
 #include "../dd-win-prof/ScopedHandle.h"
 #include "../dd-win-prof/StackFrameCollector.h"
 #include "pch.h"
@@ -17,12 +18,6 @@ constexpr DWORD kTimeoutMs = 10000;
 constexpr ULONG kDllLoadedReason = 1;  // LDR_DLL_NOTIFICATION_REASON_LOADED
 // a system module that the tests do not load otherwise
 constexpr const wchar_t* kModuleName = L"dciman32.dll";
-
-typedef VOID(CALLBACK* DllNotificationCallback_t)(ULONG, const void*, PVOID);
-typedef NTSTATUS(NTAPI* LdrRegisterDllNotification_t)(
-    ULONG, DllNotificationCallback_t, PVOID, PVOID*
-);
-typedef NTSTATUS(NTAPI* LdrUnregisterDllNotification_t)(PVOID);
 
 struct LoaderThreadState {
   std::atomic<DWORD> threadId{0};
@@ -69,23 +64,26 @@ CaptureResult CaptureSuspendedStack(
 }
 }  // namespace
 
+// Resolved once, so the sampling paths never call the loader to find them
+TEST(StackFrameCollectorTests, NtDllFunctionsAreResolved) {
+  ASSERT_TRUE(OsSpecificApi::InitializeNtDllFunctions());
+  EXPECT_NE(OsSpecificApi::NtQueryInformationThread, nullptr);
+  EXPECT_NE(OsSpecificApi::LdrRegisterDllNotification, nullptr);
+  EXPECT_NE(OsSpecificApi::LdrUnregisterDllNotification, nullptr);
+}
+
 // Unwinding a suspended thread that runs the loader can wait forever for a loader
 // lock it holds, so only its current frame is captured.
 TEST(StackFrameCollectorTests, StackOfThreadInLoaderIsNotUnwound) {
   ASSERT_EQ(::GetModuleHandleW(kModuleName), nullptr);
-  HMODULE hNtdll = ::GetModuleHandleW(L"ntdll.dll");
-  auto registerNotification = reinterpret_cast<LdrRegisterDllNotification_t>(
-      ::GetProcAddress(hNtdll, "LdrRegisterDllNotification")
-  );
-  auto unregisterNotification = reinterpret_cast<LdrUnregisterDllNotification_t>(
-      ::GetProcAddress(hNtdll, "LdrUnregisterDllNotification")
-  );
-  ASSERT_NE(registerNotification, nullptr);
-  ASSERT_NE(unregisterNotification, nullptr);
+  ASSERT_TRUE(OsSpecificApi::InitializeNtDllFunctions());
 
   LoaderThreadState state;
   PVOID cookie = nullptr;
-  ASSERT_EQ(registerNotification(0, OnDllNotification, &state, &cookie), 0);
+  ASSERT_EQ(
+      OsSpecificApi::LdrRegisterDllNotification(0, OnDllNotification, &state, &cookie),
+      0
+  );
 
   HMODULE hModule = nullptr;
   std::thread loaderThread([&state, &hModule] {
@@ -125,7 +123,7 @@ TEST(StackFrameCollectorTests, StackOfThreadInLoaderIsNotUnwound) {
   ::SetEvent(state.exit);
   loaderThread.join();
 
-  unregisterNotification(cookie);
+  OsSpecificApi::LdrUnregisterDllNotification(cookie);
   if (hModule != nullptr) {
     ::FreeLibrary(hModule);
   }
