@@ -91,10 +91,14 @@ function Invoke-Validator(
     foreach ($view in $expectedViews) {
         $validatorArgs += @("--expected-view", $view)
     }
-    if ($pythonCmd -eq "py -3") {
-        $output = & py -3 @validatorArgs 2>&1
-    } else {
-        $output = & $pythonCmd @validatorArgs 2>&1
+    $output = & {
+        $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = 1
+        if ($pythonCmd -eq "py -3") {
+            & py -3 @validatorArgs 2>&1
+        } else {
+            & $pythonCmd @validatorArgs 2>&1
+        }
     }
     $code = $LASTEXITCODE
     $output | ForEach-Object { Write-Host "    $_" }
@@ -215,7 +219,6 @@ foreach ($case in $cases) {
     $psi.EnvironmentVariables["DD_INTERNAL_PROFILING_WALLTIME_THREADS_THRESHOLD"] = "$WalltimeThreadsThreshold"
     $psi.EnvironmentVariables["DD_TRACE_LOG_DIRECTORY"] = $logDir
     $psi.EnvironmentVariables["DD_PROFILING_CPU_ENABLED"] = if ($kind -eq "cpu") { "1" } else { "0" }
-    $psi.EnvironmentVariables["DD_PROFILING_AUTO_START"] = "0"
     foreach ($name in @(
         "DD_API_KEY",
         "DD_TRACE_AGENT_URL",

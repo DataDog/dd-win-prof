@@ -98,7 +98,7 @@ ProfileDeliveryMode Profiler::GetDeliveryMode() const {
   return _callbackRegistration.DeliveryMode();
 }
 
-bool Profiler::StartProfiling(bool underLoaderLock) {
+bool Profiler::StartProfiling() {
   if (IsCalledFromProfilingCallback("StartProfiler()")) {
     return false;
   }
@@ -144,7 +144,7 @@ bool Profiler::StartProfiling(bool underLoaderLock) {
       callbackRegistration.userData,
       ProfilingSession::ProcessServices{_pThreadList.get(), this, this, this}
   );
-  if (!session->Start(underLoaderLock)) {
+  if (!session->Start()) {
     return false;
   }
 

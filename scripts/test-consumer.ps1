@@ -7,7 +7,7 @@
     Configures, builds and installs e2e-tests/consumer (C11 and C++17 executables that
     link the dd-win-prof target) with the Visual Studio generator, then verifies that:
       - GoogleTest was not downloaded
-      - no test / tool projects (Tests, Runner, ProfilerInjector, ObfSymbols, gtest...)
+      - no test / tool projects (Tests, Runner, ObfSymbols, gtest...)
         were generated
       - dd-win-prof's source tree was not modified (e.g. no files staged into
         src/reference)
@@ -68,14 +68,8 @@ function Invoke-Soft {
 }
 
 function Invoke-Consumer([string]$Path) {
-    $previousAutoStart = $env:DD_PROFILING_AUTO_START
-    try {
-        $env:DD_PROFILING_AUTO_START = '0'
-        & $Path | Out-Host
-        return ($LASTEXITCODE -eq 0)
-    } finally {
-        $env:DD_PROFILING_AUTO_START = $previousAutoStart
-    }
+    & $Path | Out-Host
+    return ($LASTEXITCODE -eq 0)
 }
 
 # Snapshot of the working tree, ignoring the dependency cache CI keeps inside it.
@@ -136,7 +130,7 @@ if ($gtest.Count -gt 0) {
 }
 
 # No test or tool projects may have been generated.
-$unwanted = '^(Tests|Runner|Runner_runtime_deps|ProfilerInjector|ObfSymbols|TestSymbols.*|gtest.*|gmock.*|Continuous|Experimental|Nightly.*)$'
+$unwanted = '^(Tests|Runner|Runner_runtime_deps|ObfSymbols|TestSymbols.*|gtest.*|gmock.*|Continuous|Experimental|Nightly.*)$'
 $projects = @(
     Get-ChildItem $buildDir -Recurse -Filter '*.vcxproj' |
         Where-Object { $_.FullName -notmatch '-subbuild|CMakeFiles' } |

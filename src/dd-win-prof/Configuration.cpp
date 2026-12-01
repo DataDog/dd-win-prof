@@ -46,7 +46,6 @@ void Configuration::InitDefaults() {
   _logDirectory = GetDefaultLogDirectoryPath();
   _pprofDirectory = fs::path();
   _isProfilerEnabled = true;
-  _isProfilerAutoStartEnabled = false;
   _isCpuProfilingEnabled = true;
   _isWallTimeProfilingEnabled = true;
   _upload.enabled = true;
@@ -87,8 +86,6 @@ Configuration::Configuration() {
   _pprofDirectory = ExtractPprofDirectory();
   _isProfilerEnabled =
       GetBooleanEnvironmentValue(EnvironmentVariables::ProfilerEnabled, true);
-  _isProfilerAutoStartEnabled =
-      GetEnvironmentValue(EnvironmentVariables::ProfilerAutoStart, false);
   _isCpuProfilingEnabled =
       GetEnvironmentValue(EnvironmentVariables::CpuProfilingEnabled, true);
   _isWallTimeProfilingEnabled =
@@ -278,10 +275,6 @@ bool Configuration::IsProfilerExplicitlyDisabled() const {
   // If _isProfilerEnabled is false, it must have been explicitly set to false
   // since the default is true (enabled by default)
   return !_isProfilerEnabled;
-}
-
-bool Configuration::IsProfilerAutoStartEnabled() const {
-  return _isProfilerAutoStartEnabled;
 }
 
 bool Configuration::IsCpuProfilingEnabled() const { return _isCpuProfilingEnabled; }

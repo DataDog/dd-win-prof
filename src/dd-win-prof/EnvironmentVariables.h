@@ -9,7 +9,6 @@
 class EnvironmentVariables final {
  public:
   constexpr static const char* ProfilerEnabled = "DD_PROFILING_ENABLED";
-  constexpr static const char* ProfilerAutoStart = "DD_PROFILING_AUTO_START";
   constexpr static const char* CpuProfilingEnabled = "DD_PROFILING_CPU_ENABLED";
   constexpr static const char* WallTimeProfilingEnabled =
       "DD_PROFILING_WALLTIME_ENABLED";

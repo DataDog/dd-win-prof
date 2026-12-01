@@ -123,13 +123,11 @@ class FakeCollector final : public ISamplesCollector {
     _providers.push_back(pProvider);
     _events.push_back(std::string("collector.Register(") + pProvider->GetName() + ")");
   }
-  bool Start(bool underLoaderLock) override {
-    _events.push_back(Call("collector.Start", "underLoaderLock", underLoaderLock));
+  bool Start() override {
+    _events.push_back("collector.Start");
     return Trigger(_startFault);
   }
-  void Abort(bool underLoaderLock) override {
-    _events.push_back(Call("collector.Abort", "underLoaderLock", underLoaderLock));
-  }
+  void Abort() override { _events.push_back("collector.Abort"); }
   std::optional<FinalExportStatus> Stop(bool shutdownOngoing) override {
     _events.push_back(Call("collector.Stop", "shutdownOngoing", shutdownOngoing));
     return FinalExportStatus::Delivered;
@@ -279,12 +277,12 @@ const Events kCreated = {
     "collector.Register(UiHangProvider)",
     "CreateSampler",
 };
-const Events kStartedCollector = {"collector.Start(underLoaderLock=0)"};
+const Events kStartedCollector = {"collector.Start"};
 const Events kStartedSampler = {"sampler.Start"};
 const Events kReleasedSampler = {"sampler.Stop", "~sampler"};
 // the remaining samples are discarded, and the exporter is destroyed without cleanup
 const Events kDiscardedCollectorAndExporter = {
-    "collector.Abort(underLoaderLock=0)", "~collector", "~exporter"
+    "collector.Abort", "~collector", "~exporter"
 };
 
 struct Recorder {
@@ -473,9 +471,9 @@ class ProfilingSessionTests : public ::testing::Test {
 
   // A failed start releases what it created in reverse order. Once it has returned,
   // the session neither stops nor releases anything again.
-  void ExpectFailedStart(const Events& expected, bool underLoaderLock = false) {
+  void ExpectFailedStart(const Events& expected) {
     auto session = CreateFakeSession();
-    EXPECT_FALSE(session->Start(underLoaderLock));
+    EXPECT_FALSE(session->Start());
     EXPECT_FALSE(session->IsRunning());
     EXPECT_EQ(_factory.events, expected);
 
@@ -802,20 +800,6 @@ TEST_F(ProfilingSessionTests, NonStandardExceptionIsCaughtAndRolledBack) {
   ));
 }
 
-TEST_F(ProfilingSessionTests, RollbackUnderLoaderLockDetachesCollectorWorkers) {
-  _factory.faults.startSampler = Fault::ReturnFalse;
-  ExpectFailedStart(
-      Join(
-          {kCreated,
-           {"collector.Start(underLoaderLock=1)"},
-           kStartedSampler,
-           kReleasedSampler,
-           {"collector.Abort(underLoaderLock=1)", "~collector", "~exporter"}}
-      ),
-      true
-  );
-}
-
 TEST_F(ProfilingSessionTests, FreshSessionStartsAfterFailedStart) {
   _factory.faults.startSampler = Fault::ReturnFalse;
   auto failed = CreateFakeSession();
@@ -892,19 +876,6 @@ TEST_F(ProfilingSessionTests, DestructionWithoutStopDiscardsSamples) {
            kDiscardedCollectorAndExporter}
       )
   );
-}
-
-TEST_F(
-    ProfilingSessionTests, DestructionAfterStartUnderLoaderLockJoinsCollectorWorkers
-) {
-  auto session = CreateFakeSession();
-  ASSERT_TRUE(session->Start(true));
-  _factory.events.clear();
-
-  // the workers have run since DllMain returned: detaching them would let them use a
-  // destroyed collector
-  session.reset();
-  EXPECT_EQ(_factory.events, Join({kReleasedSampler, kDiscardedCollectorAndExporter}));
 }
 
 // UI hang monitoring

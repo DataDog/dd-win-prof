@@ -24,8 +24,7 @@ class Profiler : public IRumViewContextProvider,
   virtual ~Profiler();
 
   bool Setup(const ProfilerConfig* pSettings);
-  // underLoaderLock: called from DllMain, where a failed start must not join threads
-  bool StartProfiling(bool underLoaderLock = false);
+  bool StartProfiling();
   bool MonitorWindowHangs(HWND hWnd);
   void StopProfiling(bool shutdownOngoing = false);
 
@@ -41,9 +40,6 @@ class Profiler : public IRumViewContextProvider,
 
   bool IsStarted() const { return _isStarted.load(std::memory_order_relaxed); }
   size_t GetThreadCount() const { return _pThreadList ? _pThreadList->Count() : 0; }
-  bool IsAutoStartEnabled() const {
-    return _pConfiguration->IsProfilerAutoStartEnabled();
-  }
 
   // RUM context management (called from the C API, thread-safe)
   bool EnterView(const char* viewName);
@@ -79,10 +75,6 @@ class Profiler : public IRumViewContextProvider,
  private:
   friend class ProfilerShutdownTest;
   friend class ProfilingDataCallbackTests;
-
-  // configuration
-  inline static constexpr std::chrono::seconds UploadInterval =
-      std::chrono::seconds(10);
 
   static Profiler* _this;
 

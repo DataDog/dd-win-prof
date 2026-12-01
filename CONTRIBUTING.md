@@ -59,7 +59,7 @@ To omit obfuscation tools from the build, pass `-DDD_WIN_PROF_BUILD_OBFUSCATION=
 |---|---|
 | `DD_WIN_PROF_BUILD_TESTS` | Unit tests (also fetches GoogleTest) |
 | `DD_WIN_PROF_BUILD_RUNNER` | The Runner test application |
-| `DD_WIN_PROF_BUILD_INJECTOR` | The ProfilerInjector utility |
+| `DD_WIN_PROF_BUILD_UIAPP` | The UIApp test application |
 | `DD_WIN_PROF_BUILD_OBFUSCATION` | The obfuscation tools (requires the DIA SDK) |
 
 Outputs are also staged into `src/reference` in development mode, or whenever the Runner is built (it consumes that directory). `DD_WIN_PROF_BUILD_INSTALL` (default: top-level only) controls all install rules: the release-package layout and the ObfSymbols install. Set any of these explicitly to override the umbrella.
