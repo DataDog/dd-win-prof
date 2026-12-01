@@ -99,8 +99,7 @@ class ProfilingSession {
   ProfilingSession& operator=(const ProfilingSession&) = delete;
 
   // Creates and starts every component, or rolls back and returns false. Called once.
-  // underLoaderLock: called from DllMain, where a rollback must not join threads.
-  bool Start(bool underLoaderLock = false);
+  bool Start();
   // At most one successful call per session.
   bool MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId);
   // Stops every component and runs the final export. Ignored if not running.
@@ -123,14 +122,13 @@ class ProfilingSession {
 
   // How TearDown releases the collector and the exporter.
   enum class Release {
-    Rollback,                 // discard the samples, join the workers
-    RollbackUnderLoaderLock,  // discard the samples, detach workers that never ran
-    Stop,                     // final export, then exporter cleanup
-    ShutdownStop,             // no final export, cleanup that skips the exporter
+    Rollback,      // discard the samples, join the workers
+    Stop,          // final export, then exporter cleanup
+    ShutdownStop,  // no final export, cleanup that skips the exporter
   };
 
   bool Prepare();
-  bool Activate(bool underLoaderLock);
+  bool Activate();
   // Releases the components in stop order.
   void TearDown(Release release);
 

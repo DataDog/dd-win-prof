@@ -125,11 +125,10 @@ ProfilingSession::ProfilingSession(
       _services(services),
       _factory(factory) {}
 
-// No final export: only Stop() exports. Once Start() has returned, the workers have
-// run, so they are joined.
+// No final export: only Stop() exports.
 ProfilingSession::~ProfilingSession() { TearDown(Release::Rollback); }
 
-bool ProfilingSession::Start(bool underLoaderLock) {
+bool ProfilingSession::Start() {
   if (_hasStarted) {
     Log::Warn("A profiling session cannot be restarted: create a new one.");
     return false;
@@ -138,14 +137,14 @@ bool ProfilingSession::Start(bool underLoaderLock) {
 
   bool success = false;
   try {
-    success = Prepare() && Activate(underLoaderLock);
+    success = Prepare() && Activate();
   } catch (const std::exception& error) {
     Log::Error("Failed to start the profiling session: ", error.what());
   } catch (...) {
     Log::Error("Failed to start the profiling session: non-standard exception.");
   }
   if (!success) {
-    TearDown(underLoaderLock ? Release::RollbackUnderLoaderLock : Release::Rollback);
+    TearDown(Release::Rollback);
   }
   _isRunning = success;
   return success;
@@ -198,8 +197,8 @@ bool ProfilingSession::Prepare() {
 }
 
 // Starts the consumers before the producer.
-bool ProfilingSession::Activate(bool underLoaderLock) {
-  return _pSamplesCollector->Start(underLoaderLock) && _pStackSamplerLoop->Start();
+bool ProfilingSession::Activate() {
+  return _pSamplesCollector->Start() && _pStackSamplerLoop->Start();
 }
 
 bool ProfilingSession::MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId) {
@@ -244,8 +243,6 @@ void ProfilingSession::TearDown(Release release) {
   // Stop the sampler before the UI hang detector: an active hang must keep
   // suppressing wait samples until sampling ends, and detector teardown resets the
   // UI thread's hang marker and wait timestamp.
-  // After a failed start, the sampler thread does not exist: resetting the loop does
-  // not join it, which would hang under the loader lock.
   if (_pStackSamplerLoop != nullptr) {
     _pStackSamplerLoop->Stop();
     _pStackSamplerLoop.reset();
@@ -260,7 +257,7 @@ void ProfilingSession::TearDown(Release release) {
     if (isStop) {
       LogFinalStatus(_pSamplesCollector->Stop(shutdownOngoing));
     } else {
-      _pSamplesCollector->Abort(release == Release::RollbackUnderLoaderLock);
+      _pSamplesCollector->Abort();
     }
     _pSamplesCollector.reset();
   }

@@ -34,7 +34,7 @@ void SamplesCollector::Register(ISamplesProvider* samplesProvider) {
   _samplesProviders.push_front(std::make_pair(samplesProvider, 0));
 }
 
-bool SamplesCollector::Start(bool underLoaderLock) {
+bool SamplesCollector::Start() {
   std::lock_guard lock(_lifecycleMutex);
 
   if (_hasStarted || IsStopRequested()) {
@@ -44,40 +44,37 @@ bool SamplesCollector::Start(bool underLoaderLock) {
   _hasStarted = true;
 
   // workers block in their first wait until both are created
-  std::unique_lock startupLock(_stopState->mutex);
+  std::unique_lock startupLock(_stopMutex);
   try {
-    // a worker must not touch this instance before its first wait returns
-    _workerThread = _threadFactory([this, stopState = _stopState] {
+    _workerThread = _threadFactory([this] {
       OpSysTools::SetNativeThreadName(WorkerThreadName);
-      while (!WaitForStop(*stopState, CollectingPeriod)) {
+      while (!WaitForStop(CollectingPeriod)) {
         CollectSamples(_samplesProviders);
       }
     });
-    _exporterThread = _threadFactory(
-        [this, stopState = _stopState, uploadInterval = _uploadInterval] {
-          OpSysTools::SetNativeThreadName(ExporterThreadName);
-          // no periodic export once shutdown is signaled
-          while (!WaitForStop(*stopState, uploadInterval) && !IsShutdownReceived()) {
-            Export();
-          }
-        }
-    );
+    _exporterThread = _threadFactory([this, uploadInterval = _uploadInterval] {
+      OpSysTools::SetNativeThreadName(ExporterThreadName);
+      // no periodic export once shutdown is signaled
+      while (!WaitForStop(uploadInterval) && !IsShutdownReceived()) {
+        Export();
+      }
+    });
   } catch (const std::exception& error) {
     Log::Error("Failed to create a SamplesCollector thread: ", error.what());
     // roll back without collecting or exporting
-    _stopState->isRequested = true;
+    _isStopRequested = true;
     startupLock.unlock();
-    StopWorkers(underLoaderLock);
+    StopWorkers();
     return false;
   }
   _isRunning = true;
   return true;
 }
 
-void SamplesCollector::Abort(bool underLoaderLock) {
+void SamplesCollector::Abort() {
   std::lock_guard lock(_lifecycleMutex);
   _isRunning = false;
-  StopWorkers(underLoaderLock);
+  StopWorkers();
 }
 
 std::optional<FinalExportStatus> SamplesCollector::Stop(bool shutdownOngoing) {
@@ -106,31 +103,23 @@ std::optional<FinalExportStatus> SamplesCollector::Stop(bool shutdownOngoing) {
   return ExportFinal();
 }
 
-void SamplesCollector::StopWorkers(bool underLoaderLock) {
+void SamplesCollector::StopWorkers() {
   {
-    std::lock_guard lock(_stopState->mutex);
-    _stopState->isRequested = true;
+    std::lock_guard lock(_stopMutex);
+    _isStopRequested = true;
   }
-  _stopState->condition.notify_all();
+  _stopCondition.notify_all();
 
   // producer first, then consumer
-  ReleaseWorker(_workerThread, underLoaderLock);
-  ReleaseWorker(_exporterThread, underLoaderLock);
+  JoinWorker(_workerThread);
+  JoinWorker(_exporterThread);
 }
 
-void SamplesCollector::ReleaseWorker(std::thread& thread, bool underLoaderLock) {
+void SamplesCollector::JoinWorker(std::thread& thread) {
   if (!thread.joinable()) {
     return;
   }
 
-  // Joining would never return: a thread created under the loader lock cannot run
-  // before DllMain returns. Detaching is safe only because this thread was created in
-  // the same DllMain call and has not run yet: once it can, it sees the stop request
-  // on its first wait and exits without touching this instance.
-  if (underLoaderLock) {
-    thread.detach();
-    return;
-  }
   if (thread.get_id() == std::this_thread::get_id()) {
     Log::Error("A SamplesCollector thread cannot stop its own collector.");
     std::terminate();
@@ -143,18 +132,14 @@ void SamplesCollector::ReleaseWorker(std::thread& thread, bool underLoaderLock) 
   }
 }
 
-bool SamplesCollector::WaitForStop(
-    StopState& stopState, std::chrono::nanoseconds timeout
-) {
-  std::unique_lock lock(stopState.mutex);
-  return stopState.condition.wait_for(lock, timeout, [&stopState] {
-    return stopState.isRequested;
-  });
+bool SamplesCollector::WaitForStop(std::chrono::nanoseconds timeout) {
+  std::unique_lock lock(_stopMutex);
+  return _stopCondition.wait_for(lock, timeout, [this] { return _isStopRequested; });
 }
 
 bool SamplesCollector::IsStopRequested() {
-  std::lock_guard lock(_stopState->mutex);
-  return _stopState->isRequested;
+  std::lock_guard lock(_stopMutex);
+  return _isStopRequested;
 }
 
 void SamplesCollector::Export() {

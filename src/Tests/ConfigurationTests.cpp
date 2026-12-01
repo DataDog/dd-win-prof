@@ -260,7 +260,6 @@ TEST_F(ConfigurationTest, ResetToDefaults_RestoresAllFieldsToDefaults) {
   config.ResetToDefaults();
 
   EXPECT_TRUE(config.IsProfilerEnabled());
-  EXPECT_FALSE(config.IsProfilerAutoStartEnabled());
   EXPECT_TRUE(config.IsCpuProfilingEnabled());
   EXPECT_TRUE(config.IsWallTimeProfilingEnabled());
   EXPECT_TRUE(config.IsExportEnabled());

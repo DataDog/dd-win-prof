@@ -46,47 +46,6 @@ class CountingProvider : public ISamplesProvider {
 
   std::atomic<int> moveCalls{0};
 };
-
-// Threads created in DllMain cannot run before the loader lock is released: these
-// ones run their routine only after Release(), possibly once their collector is gone.
-class LoaderLock {
- public:
-  // creation number failingCreation throws; 0 never fails
-  SamplesCollector::ThreadFactory ThreadFactory(int failingCreation = 0) {
-    return [state = _state, failingCreation](std::function<void()> routine) {
-      if (++state->created == failingCreation) {
-        throw std::runtime_error("injected thread creation failure");
-      }
-      return std::thread([state, routine = std::move(routine)] {
-        state->released.wait();
-        routine();
-        ++state->returned;
-      });
-    };
-  }
-
-  void Release() { _state->release.set_value(); }
-
-  bool WaitForReturns(int count) const {
-    for (int i = 0; i < 500; ++i) {
-      if (_state->returned >= count) {
-        return true;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    return false;
-  }
-
- private:
-  // shared with the detached threads, which may outlive the test body
-  struct State {
-    std::promise<void> release;
-    std::shared_future<void> released = release.get_future().share();
-    std::atomic<int> created{0};
-    std::atomic<int> returned{0};
-  };
-  std::shared_ptr<State> _state = std::make_shared<State>();
-};
 }  // namespace
 
 class SamplesCollectorTests : public ::testing::Test {
@@ -213,48 +172,6 @@ TEST_F(SamplesCollectorTests, FreshCollectorStartsAfterFailedStart) {
   EXPECT_GE(provider.moveCalls, 1);
   EXPECT_EQ(_callbackCounts.calls, 1);
   EXPECT_EQ(_callbackCounts.finalCalls, 1);
-}
-
-TEST_F(SamplesCollectorTests, FailedStartUnderLoaderLockDetachesWorker) {
-  LoaderLock loaderLock;
-  CountingProvider provider;
-  // on the heap, so that a worker touching it after destruction is detected
-  auto collector = std::make_unique<SamplesCollector>(
-      &_configuration, _exporter.get(), loaderLock.ThreadFactory(2)
-  );
-  collector->Register(&provider);
-
-  // joining here would hang: the worker cannot run yet
-  EXPECT_FALSE(collector->Start(true));
-  EXPECT_FALSE(HasJoinableThread(*collector));
-  collector.reset();
-
-  // the worker runs after its collector is destroyed
-  loaderLock.Release();
-  ASSERT_TRUE(loaderLock.WaitForReturns(1));
-  EXPECT_EQ(provider.moveCalls, 0);
-  EXPECT_EQ(_callbackCounts.calls, 0);
-}
-
-TEST_F(SamplesCollectorTests, AbortUnderLoaderLockDetachesWorkers) {
-  LoaderLock loaderLock;
-  CountingProvider provider;
-  auto collector = std::make_unique<SamplesCollector>(
-      &_configuration, _exporter.get(), loaderLock.ThreadFactory()
-  );
-  collector->Register(&provider);
-
-  EXPECT_TRUE(collector->Start(true));
-  collector->Abort(true);
-  EXPECT_FALSE(HasJoinableThread(*collector));
-  EXPECT_EQ(collector->Stop(), std::nullopt);
-  EXPECT_FALSE(collector->Start(true));
-  collector.reset();
-
-  loaderLock.Release();
-  ASSERT_TRUE(loaderLock.WaitForReturns(2));
-  EXPECT_EQ(provider.moveCalls, 0);
-  EXPECT_EQ(_callbackCounts.calls, 0);
 }
 
 TEST_F(SamplesCollectorTests, StopBeforeStartIsIdempotentAndPreventsStart) {

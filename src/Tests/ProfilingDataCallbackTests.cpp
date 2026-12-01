@@ -216,7 +216,6 @@ void ExpectSameConfiguration(
   EXPECT_EQ(
       actual.IsProfilerExplicitlyDisabled(), expected.IsProfilerExplicitlyDisabled()
   );
-  EXPECT_EQ(actual.IsProfilerAutoStartEnabled(), expected.IsProfilerAutoStartEnabled());
   EXPECT_EQ(actual.IsCpuProfilingEnabled(), expected.IsCpuProfilingEnabled());
   EXPECT_EQ(actual.IsWallTimeProfilingEnabled(), expected.IsWallTimeProfilingEnabled());
   EXPECT_EQ(
