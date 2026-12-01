@@ -72,6 +72,7 @@ constexpr UINT WM_APP_SOAK_SLEEP = WM_APP + 3;
 constexpr UINT kSoakStepMs = 300;
 constexpr UINT kSoakSleepMs = 150;
 constexpr DWORD kSoakBlockTimeoutMs = 30000;
+constexpr DWORD kSoakPollMs = 10;
 
 // Time the automation worker waits, on top of the hang duration, before posting
 // the next hang. It lets the UI thread pump long enough for the watchdog to
@@ -548,8 +549,19 @@ DWORD WINAPI SoakProc(LPVOID param) {
 
     releaseNs = NowNs();
     ::SetEvent(g_soakEvent);
-    ::Sleep(kSoakSleepMs + kSoakStepMs);
-    sleepEndNs = g_soakSleepEndNs.load();
+    // On a loaded machine, the UI thread can take much longer than kSoakSleepMs to
+    // remove the stale probe and finish the Sleep hang.
+    const auto sleepDeadline = std::chrono::steady_clock::now() +
+                               std::chrono::milliseconds(kSoakBlockTimeoutMs);
+    while ((sleepEndNs = g_soakSleepEndNs.load()) == 0 &&
+           std::chrono::steady_clock::now() < sleepDeadline) {
+      ::Sleep(kSoakPollMs);
+    }
+    if (sleepEndNs == 0) {
+      g_exitCode = 34;
+      break;
+    }
+    ::Sleep(kSoakStepMs);
   }
 
   ::SetEvent(g_soakEvent);
