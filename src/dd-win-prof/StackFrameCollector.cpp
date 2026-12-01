@@ -6,6 +6,21 @@
 
 #include "pch.h"
 
+namespace {
+// TEB::SameTebFlags and its LoadOwner and LoaderWorker bits (x64, from the ntdll
+// symbols). One of them is set while the thread runs the loader.
+constexpr size_t SameTebFlagsOffset = 0x17EE;
+constexpr USHORT LoadOwnerFlag = 0x1000;
+constexpr USHORT LoaderWorkerFlag = 0x2000;
+
+bool IsLoaderThread(const NT_TIB* pThreadTib) {
+  USHORT sameTebFlags = *reinterpret_cast<const USHORT*>(
+      reinterpret_cast<const BYTE*>(pThreadTib) + SameTebFlagsOffset
+  );
+  return (sameTebFlags & (LoadOwnerFlag | LoaderWorkerFlag)) != 0;
+}
+}  // namespace
+
 StackFrameCollector::StackFrameCollector() {}
 
 StackFrameCollector::~StackFrameCollector() {}
@@ -34,7 +49,16 @@ bool StackFrameCollector::CaptureStack(
   // Get thread stack limits:
   DWORD64 stackLimit = 0;
   DWORD64 stackBase = 0;
-  TryGetThreadStackBoundaries(hThread, &stackLimit, &stackBase);
+  const NT_TIB* pThreadTib = GetThreadTib(hThread);
+  if (pThreadTib != nullptr) {
+    // A thread that maps or unmaps a module can hold the lock taken by
+    // RtlLookupFunctionEntry(): unwinding it while it is suspended would deadlock.
+    if (IsLoaderThread(pThreadTib)) {
+      return false;
+    }
+    stackBase = reinterpret_cast<DWORD64>(pThreadTib->StackBase);
+    stackLimit = reinterpret_cast<DWORD64>(pThreadTib->StackLimit);
+  }
 
   uint64_t imageBaseAddress = 0;
   UNWIND_HISTORY_TABLE historyTable;
@@ -210,11 +234,8 @@ typedef struct _THREAD_BASIC_INFORMATION {
   KPRIORITY BasePriority;
 } THREAD_BASIC_INFORMATION, *PTHREAD_BASIC_INFORMATION;
 
-bool StackFrameCollector::TryGetThreadStackBoundaries(
-    HANDLE threadHandle, DWORD64* pStackLimit, DWORD64* pStackBase
-) {
-  *pStackLimit = *pStackBase = 0;
-
+// The TEB starts with the NT_TIB
+const NT_TIB* StackFrameCollector::GetThreadTib(HANDLE threadHandle) {
   // Called while the target thread is suspended: a loader function such as
   // GetModuleHandle() here would deadlock if the thread holds a loader lock.
   THREAD_BASIC_INFORMATION threadBasicInfo;
@@ -229,15 +250,9 @@ bool StackFrameCollector::TryGetThreadStackBoundaries(
             ));
   hasThreadInfo =
       hasThreadInfo && (threadInfoResultSize <= sizeof(THREAD_BASIC_INFORMATION));
-
-  if (hasThreadInfo) {
-    NT_TIB* pThreadTib = static_cast<NT_TIB*>(threadBasicInfo.TebBaseAddress);
-    if (nullptr != pThreadTib) {
-      *pStackBase = reinterpret_cast<DWORD64>(pThreadTib->StackBase);
-      *pStackLimit = reinterpret_cast<DWORD64>(pThreadTib->StackLimit);
-      return true;
-    }
+  if (!hasThreadInfo) {
+    return nullptr;
   }
 
-  return false;
+  return static_cast<const NT_TIB*>(threadBasicInfo.TebBaseAddress);
 }

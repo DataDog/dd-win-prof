@@ -44,9 +44,7 @@ class StackFrameCollector {
   bool TrySuspendThread(std::shared_ptr<ThreadInfo> pThreadInfo, CONTEXT& seedContext);
 
  private:
-  bool TryGetThreadStackBoundaries(
-      HANDLE threadHandle, DWORD64* pStackLimit, DWORD64* pStackBase
-  );
+  const NT_TIB* GetThreadTib(HANDLE threadHandle);
   bool ValidatePointerInStack(
       DWORD64 pointerValue, DWORD64 stackLimit, DWORD64 stackBase
   );
