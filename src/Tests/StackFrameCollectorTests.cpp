@@ -16,8 +16,17 @@
 namespace {
 constexpr DWORD kTimeoutMs = 10000;
 constexpr ULONG kDllLoadedReason = 1;  // LDR_DLL_NOTIFICATION_REASON_LOADED
-// a system module that the tests do not load otherwise
+// system modules that the tests do not load otherwise
 constexpr const wchar_t* kModuleName = L"dciman32.dll";
+constexpr const wchar_t* kVerifyModuleName = L"msacm32.dll";
+
+using LoaderFlagsState = StackFrameCollector::LoaderFlagsState;
+
+// the loader flags state is process-wide
+struct LoaderFlagsStateRestorer {
+  LoaderFlagsState saved = StackFrameCollector::GetLoaderFlagsState();
+  ~LoaderFlagsStateRestorer() { StackFrameCollector::SetLoaderFlagsState(saved); }
+};
 
 struct LoaderThreadState {
   std::atomic<DWORD> threadId{0};
@@ -70,6 +79,61 @@ TEST(StackFrameCollectorTests, NtDllFunctionsAreResolved) {
   EXPECT_NE(OsSpecificApi::NtQueryInformationThread, nullptr);
   EXPECT_NE(OsSpecificApi::LdrRegisterDllNotification, nullptr);
   EXPECT_NE(OsSpecificApi::LdrUnregisterDllNotification, nullptr);
+}
+
+// The TEB loader flags are clear on a thread that does not run the loader
+TEST(StackFrameCollectorTests, LoaderFlagsAreClearOutsideLoader) {
+  LoaderFlagsStateRestorer restorer;
+  StackFrameCollector::SetLoaderFlagsState(LoaderFlagsState::NotVerified);
+
+  std::thread([] { StackFrameCollector::CheckLoaderFlags(); }).join();
+
+  EXPECT_NE(StackFrameCollector::GetLoaderFlagsState(), LoaderFlagsState::Mismatch);
+}
+
+// The DLL notification runs inside the loader, where the TEB loader flags are set
+TEST(StackFrameCollectorTests, LoaderFlagsAreVerifiedWhenModuleIsLoaded) {
+  ASSERT_EQ(::GetModuleHandleW(kVerifyModuleName), nullptr);
+  LoaderFlagsStateRestorer restorer;
+  StackFrameCollector::CheckLoaderFlags();
+  StackFrameCollector::SetLoaderFlagsState(LoaderFlagsState::NotVerified);
+
+  HMODULE hModule = ::LoadLibraryW(kVerifyModuleName);
+  ASSERT_NE(hModule, nullptr);
+  ::FreeLibrary(hModule);
+
+  EXPECT_EQ(StackFrameCollector::GetLoaderFlagsState(), LoaderFlagsState::Verified);
+}
+
+// After a mismatch, the loader flags cannot tell if a thread runs the loader
+TEST(StackFrameCollectorTests, NoStackIsCapturedAfterLoaderFlagsMismatch) {
+  LoaderFlagsStateRestorer restorer;
+  StackFrameCollector::SetLoaderFlagsState(LoaderFlagsState::Mismatch);
+
+  ScopedHandle exit{::CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+  std::thread thread([&exit] { ::WaitForSingleObject(exit, kTimeoutMs); });
+  HANDLE hThread = nullptr;
+  ASSERT_TRUE(
+      ::DuplicateHandle(
+          ::GetCurrentProcess(),
+          thread.native_handle(),
+          ::GetCurrentProcess(),
+          &hThread,
+          0,
+          FALSE,
+          DUPLICATE_SAME_ACCESS
+      )
+  );
+  auto pThreadInfo = std::make_shared<ThreadInfo>(::GetThreadId(hThread), hThread);
+  StackFrameCollector collector;
+
+  CaptureResult result = CaptureSuspendedStack(collector, pThreadInfo);
+  ::SetEvent(exit);
+  thread.join();
+
+  // suspended, but no frame written
+  EXPECT_FALSE(result.isCaptured);
+  EXPECT_EQ(result.framesCount, 64);
 }
 
 // Unwinding a suspended thread that runs the loader can wait forever for a loader
