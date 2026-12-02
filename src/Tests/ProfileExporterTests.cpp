@@ -19,7 +19,6 @@
 
 #include "../dd-win-prof/Configuration.h"
 #include "../dd-win-prof/ISamplesProvider.h"
-#include "../dd-win-prof/LibDatadogHelper.h"
 #include "../dd-win-prof/ProfileExporter.h"
 #include "../dd-win-prof/Profiler.h"
 #include "../dd-win-prof/Sample.h"
