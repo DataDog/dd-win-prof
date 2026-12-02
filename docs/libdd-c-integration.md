@@ -81,7 +81,7 @@ Existing conventions and `libdd-c` `v0.1.0` behavior:
 
 ### Release v0.1.0 + optional libdatadog v51.0.0 standalone exporter
 
-Changes on top of the uncommitted `3d62818` merge:
+Changes on top of `main` (`11df814`, including the earlier `3d62818` merge):
 
 - `cmake/libdd-c.cmake` pins `libdd-c` `v0.1.0` source release archive with
   verified SHA256 `4173337d6e17cd757e8025d559ad85ab3f627065f15d9b6688d8a48c6f8b823e`,
