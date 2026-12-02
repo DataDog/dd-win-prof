@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "Log.h"
+#include "OsSpecificApi.h"
 #include "ProfileExporter.h"
 #include "ProfilingConstants.h"
 #include "pch.h"
@@ -130,6 +131,13 @@ bool Profiler::StartProfiling() {
   }
 
   Log::Info("Starting profiler...");
+
+  if (!OsSpecificApi::InitializeNtDllFunctions()) {
+    Log::Error(
+        "NtQueryInformationThread is not found in ntdll.dll: profiling disabled."
+    );
+    return false;
+  }
 
   // a failure to register the hang probe message is not fatal, but it will prevent UI
   // hang detection from working (i.e. MonitorWindowHangs() will fail)

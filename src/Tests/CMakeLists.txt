@@ -14,6 +14,7 @@ add_executable(Tests
     ProfilingSessionTests.cpp
     RumContextTests.cpp
     SamplesCollectorTests.cpp
+    StackFrameCollectorTests.cpp
     StackSamplerLoopTests.cpp
     SymbolicationTests.cpp
     ThreadListTests.cpp

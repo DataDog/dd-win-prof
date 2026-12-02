@@ -351,6 +351,7 @@ void UiHangDetector::AddHangSample(
     std::chrono::nanoseconds duration
 ) {
   // get the callstack of the hang thread
+  StackFrameCollector::CheckLoaderFlags();
   CONTEXT seedContext;
   if (!_stackFrameCollector.TrySuspendThread(_pThreadInfo, seedContext)) {
     return;

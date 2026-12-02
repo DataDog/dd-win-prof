@@ -2,6 +2,8 @@
 // the Apache 2 License. This product includes software developed at Datadog
 // (https://www.datadoghq.com/). Copyright 2025 Datadog, Inc.
 
+#include "OsSpecificApi.h"
+
 #include <winternl.h>
 
 #include <algorithm>
@@ -93,27 +95,35 @@ typedef struct {
 } SYSTEM_THREAD_INFORMATION;
 
 #define SYSTEMTHREADINFORMATION 40
-typedef NTSTATUS(WINAPI* NtQueryInformationThread_)(HANDLE, int, PVOID, ULONG, PULONG);
 NtQueryInformationThread_ NtQueryInformationThread = nullptr;
+LdrRegisterDllNotification_ LdrRegisterDllNotification = nullptr;
+LdrUnregisterDllNotification_ LdrUnregisterDllNotification = nullptr;
 
 typedef BOOL(WINAPI* GetLogicalProcessorInformation_)(
     PSYSTEM_LOGICAL_PROCESSOR_INFORMATION, PDWORD
 );
 GetLogicalProcessorInformation_ GetLogicalProcessorInformation = nullptr;
 
-bool InitializeNtQueryInformationThreadCallback() {
+bool InitializeNtDllFunctions() {
+  // written only before the first profiler thread starts, never after
+  if (NtQueryInformationThread != nullptr) {
+    return true;
+  }
+
   auto hModule = GetModuleHandleA("NtDll.dll");
   if (hModule == nullptr) {
     return false;
   }
 
+  LdrRegisterDllNotification = (LdrRegisterDllNotification_)GetProcAddress(
+      hModule, "LdrRegisterDllNotification"
+  );
+  LdrUnregisterDllNotification = (LdrUnregisterDllNotification_)GetProcAddress(
+      hModule, "LdrUnregisterDllNotification"
+  );
   NtQueryInformationThread =
       (NtQueryInformationThread_)GetProcAddress(hModule, "NtQueryInformationThread");
-  if (NtQueryInformationThread == nullptr) {
-    return false;
-  }
-
-  return true;
+  return NtQueryInformationThread != nullptr;
 }
 
 bool IsRunning(ULONG threadState) {
@@ -130,9 +140,7 @@ bool IsRunning(ULONG threadState) {
 // internal helper to call NtQueryInformationThread undocumented API
 bool QueryInformationThread(HANDLE hThread, SYSTEM_THREAD_INFORMATION& sti) {
   if (NtQueryInformationThread == nullptr) {
-    if (!InitializeNtQueryInformationThreadCallback()) {
-      return false;
-    }
+    return false;
   }
 
   auto size = sizeof(SYSTEM_THREAD_INFORMATION);

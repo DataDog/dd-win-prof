@@ -291,6 +291,8 @@ void StackSamplerLoop::CollectOneThreadSample(
     PROFILING_TYPE profilingType,
     ULONG waitingReason
 ) {
+  StackFrameCollector::CheckLoaderFlags();
+
   // Suspend the thread AND grab its CONTEXT in one shot. The CONTEXT acts both
   // as the suspend-fence (per Raymond Chen) and as the unwind seed below, so we
   // pay for a single GetThreadContext per sample instead of two.

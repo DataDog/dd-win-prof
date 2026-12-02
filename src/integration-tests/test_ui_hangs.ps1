@@ -194,6 +194,7 @@ foreach ($case in $cases) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $uiApp
     $psi.UseShellExecute = $false
+    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
     $psi.WorkingDirectory = Split-Path -Parent $uiApp
 
     $appArgs = @(

@@ -43,22 +43,23 @@ class StackFrameCollector {
   // eventually call ::ResumeThread on the thread.
   bool TrySuspendThread(std::shared_ptr<ThreadInfo> pThreadInfo, CONTEXT& seedContext);
 
+  // The TEB loader flags tell if a thread runs the loader. Their offset is
+  // undocumented: after a mismatch, CaptureStack fails for the rest of the process.
+  enum class LoaderFlagsState { NotVerified, Verified, Mismatch };
+
+  // Call it from a profiler thread, out of the loader, before a stack capture: checks
+  // that the flags are clear on the current thread, registers once the DLL
+  // notification that checks they are set in the loader, and logs a mismatch once.
+  static void CheckLoaderFlags();
+  // The DLL notification must not outlive the module (FreeLibrary)
+  static void UnregisterDllNotification();
+  static LoaderFlagsState GetLoaderFlagsState();
+  // for testing purposes
+  static void SetLoaderFlagsState(LoaderFlagsState state);
+
  private:
-  bool TryGetThreadStackBoundaries(
-      HANDLE threadHandle, DWORD64* pStackLimit, DWORD64* pStackBase
-  );
+  const NT_TIB* GetThreadTib(HANDLE threadHandle);
   bool ValidatePointerInStack(
       DWORD64 pointerValue, DWORD64 stackLimit, DWORD64 stackBase
   );
-
- private:
-  // Function pointer for NtQueryInformationThread
-  typedef NTSTATUS(__stdcall* NtQueryInformationThreadDelegate_t)(
-      HANDLE ThreadHandle,
-      THREADINFOCLASS ThreadInformationClass,
-      PVOID ThreadInformation,
-      ULONG ThreadInformationLength,
-      PULONG ReturnLength
-  );
-  static NtQueryInformationThreadDelegate_t s_ntQueryInformationThreadDelegate;
 };
