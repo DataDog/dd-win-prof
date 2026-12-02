@@ -85,7 +85,8 @@ Use the existing export lock, without introducing another thread or lock.
   remaining due. Verify no clear runs on a failed/nonempty reset path.
 - Decode profiles spanning the first clear boundary using the existing
   prof-correctness tooling. Preserve definitions, period, values, labels, symbols
-  and callback-owned bytes; ensure the next window records successfully.
+  and consumer-owned copies of callback bytes; ensure the next window records
+  successfully.
 - Update the active public-API smoke harness in
   `packages/profile-aggregation/benchmarks/harness`: its backend currently only
   calls reset, and its recovery assertions/message assume automatic three-cycle
@@ -138,6 +139,21 @@ required a comma after the last HTTP tag. The test now checks complete tokens in
 the extracted tag field. Only that test changed before the full passing rerun.
 Production sources and the producer snapshot were unchanged between attempts.
 
-The interval remains provisional. GitHub CI private-repository authentication and
-synchronizing newer main changes remain separate work; neither was changed here.
+The interval remains provisional. Those Windows results predate the local merge
+of main `3d62818`, which adopts synchronous borrowed C callback spans and the fifth
+UI-hang sample column while preserving the retention policy. Its three policy
+tests now use C callbacks with userdata; throwing-callback cases were removed to
+follow the upstream contract. Host dependency checks, UI-hang validator unit
+tests, Go vet and checker cross-build pass.
+
+The local merge subsequently passed Windows job
+`20261119T173819Z-run-script-dd-win-prof-8bac3c7c`: 245/245 Release and 245/245 ASan
+tests, including all three retention policy tests, seven dependency/example
+checks and 23 Python checks. C11/C++17 source/installed/downstream consumers,
+five-column callback capture, UI-hang duration scenarios and all six decoded
+baseline/candidate fixtures passed. Evidence is under
+`winshare/artifacts/prof-16455-libdd-c-main-3d62818-20261119-rerun/`.
+The preceding compile failure and one-line test-constructor fix are recorded in
+the integration guide. The merge is not committed or published. GitHub CI
+private-repository authentication remains separate work.
 

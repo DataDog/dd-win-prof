@@ -51,6 +51,7 @@ add_library(dd-win-prof SHARED
     ScopedHandle.h
     StackFrameCollector.h
     StackSamplerLoop.h
+    StandaloneHttpExporter.h
     Symbolication.h
     TagsHelper.h
     ThreadInfo.h
@@ -85,7 +86,6 @@ target_compile_definitions(dd-win-prof PRIVATE
 # C core and logging include directories are private target dependencies.
 target_link_libraries(dd-win-prof PRIVATE
     ddc::profiling
-    profile_exporter
     dd_win_prof_spdlog
     dbghelp.lib
     ws2_32.lib
@@ -99,6 +99,13 @@ target_link_libraries(dd-win-prof PRIVATE
     ncrypt.lib
     windowsapp.lib
 )
+
+if(DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER)
+    target_sources(dd-win-prof PRIVATE StandaloneHttpExporterLibDatadog.cpp)
+    target_link_libraries(dd-win-prof PRIVATE dd_win_prof_libdatadog_static)
+else()
+    target_sources(dd-win-prof PRIVATE StandaloneHttpExporterDisabled.cpp)
+endif()
 
 # UAC elevation prompt is disabled for this DLL (matches EnableUAC=false in the
 # vcxproj linker settings).

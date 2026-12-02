@@ -17,9 +17,7 @@ struct ProfileEncodingApi {
 class PprofAggregator {
  public:
   explicit PprofAggregator(
-      std::span<const SampleValueType> types,
-      int periodMs = 60000,
-      ProfileEncodingApi api = {}
+      std::span<const SampleValueType> types, ProfileEncodingApi api = {}
   );
   ~PprofAggregator();
   PprofAggregator(const PprofAggregator&) = delete;

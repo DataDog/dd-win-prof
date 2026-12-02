@@ -4,8 +4,8 @@
     nothing meant only for dd-win-prof developers leaks into it.
 
 .DESCRIPTION
-    Configures, builds and installs e2e-tests/consumer (a C++17 executable that links
-    the dd-win-prof target) with the Visual Studio generator, then verifies that:
+    Configures, builds and installs e2e-tests/consumer (C11 and C++17 executables that
+    link the dd-win-prof target) with the Visual Studio generator, then verifies that:
       - GoogleTest was not downloaded
       - no test / tool projects (Tests, Runner, ProfilerInjector, ObfSymbols, gtest...)
         were generated
@@ -19,8 +19,9 @@
       - a separate project (consumer/downstream) can configure, compile and link
         against the installed, exported dd-win-prof target (include path, header
         install and import library)
-      - consumers can register the SDK callback and retain a profile after stop
-        through both FetchContent and installed headers
+      - C and C++ consumers can register the SDK callback, copy its borrowed bytes
+        during the callback, and retain a profile after stop through both FetchContent
+        and installed headers
     The compile steps additionally fail if dd-win-prof exposes implementation headers
     (see consumer/main.cpp) or either published header isn't self-contained.
 
@@ -110,10 +111,16 @@ Invoke-Checked cmake --install $buildDir --config $Config --prefix $installDir
 
 $failures = @()
 if (-not (Invoke-Consumer (Join-Path $buildDir "$Config/consumer.exe"))) {
-    $failures += 'FetchContent consumer failed SDK callback delivery'
+    $failures += 'FetchContent C++ consumer failed SDK callback delivery'
+}
+if (-not (Invoke-Consumer (Join-Path $buildDir "$Config/consumer-c.exe"))) {
+    $failures += 'FetchContent C consumer failed SDK callback delivery'
 }
 if (-not (Invoke-Consumer (Join-Path $installDir 'bin/consumer.exe'))) {
-    $failures += 'Installed consumer failed SDK callback delivery'
+    $failures += 'Installed C++ consumer failed SDK callback delivery'
+}
+if (-not (Invoke-Consumer (Join-Path $installDir 'bin/consumer-c.exe'))) {
+    $failures += 'Installed C consumer failed SDK callback delivery'
 }
 
 # A project that only has the installed prefix must be able to use the exported target:
@@ -125,18 +132,36 @@ $ok = Invoke-Soft cmake -G 'Visual Studio 17 2022' -A x64 `
     ('-DDD_WIN_PROF_CONSUMER_PREFIX=' + ($installDir -replace '\\', '/'))
 if ($ok) { $ok = Invoke-Soft cmake --build $downstreamDir --config $Config }
 if ($ok) { $ok = Invoke-Consumer (Join-Path $downstreamDir "$Config/downstream.exe") }
+if ($ok) { $ok = Invoke-Consumer (Join-Path $downstreamDir "$Config/downstream-c.exe") }
 if (-not $ok) {
     $failures += 'A project using the installed, exported dd-win-prof target failed to configure, build or run its SDK callback'
 }
 
-# GoogleTest must not have been fetched.
+# GoogleTest and libdatadog must not have been fetched.
 $gtest = @(Get-ChildItem $depsDir -Directory -Filter 'googletest*' -ErrorAction SilentlyContinue)
 if ($gtest.Count -gt 0) {
     $failures += "GoogleTest was fetched: $($gtest.Name -join ', ')"
 }
+$libdatadogDeps = @(Get-ChildItem $depsDir -Directory -Filter 'libdatadog*' -ErrorAction SilentlyContinue)
+if ($libdatadogDeps.Count -gt 0) {
+    $failures += "libdatadog was fetched in exporter-free consumer build: $($libdatadogDeps.Name -join ', ')"
+}
+
+# Verify build/link inputs in consumer vcxproj files have no libdatadog references
+# (proves neither static nor dynamic linking nor compiling libdatadog).
+$vcxprojFiles = @(Get-ChildItem $buildDir -Recurse -Filter '*.vcxproj' | Where-Object { $_.FullName -notmatch '-subbuild|CMakeFiles' })
+$libdatadogRefs = @(Select-String -Path $vcxprojFiles -Pattern 'datadog_profiling_ffi|libdatadog|StandaloneHttpExporterLibDatadog' -ErrorAction SilentlyContinue)
+if ($libdatadogRefs.Count -gt 0) {
+    $failures += "Consumer build/link inputs reference libdatadog: $($libdatadogRefs[0].Path):$($libdatadogRefs[0].LineNumber)"
+}
+$exportedTargets = @(Get-ChildItem (Join-Path $installDir 'lib/cmake/consumer') -Filter '*.cmake' -ErrorAction SilentlyContinue)
+$exportedLibdatadog = @(Select-String -Path $exportedTargets -Pattern 'datadog_profiling_ffi|libdatadog' -ErrorAction SilentlyContinue)
+if ($exportedLibdatadog.Count -gt 0) {
+    $failures += "Exported CMake targets reference libdatadog: $($exportedLibdatadog[0].Path):$($exportedLibdatadog[0].LineNumber)"
+}
 
 # No test or tool projects may have been generated.
-$unwanted = '^(exporter_protocol_tests|exporter_probe|ddc_profiling_(test_.*|stack_encoding|collisions)|ddc_profile_example_.*|libzstd.*|Tests|Runner|Runner_runtime_deps|ProfilerInjector|ObfSymbols|TestSymbols.*|gtest.*|gmock.*|Continuous|Experimental|Nightly.*)$'
+$unwanted = '^(ddc_profiling_(test_.*|stack_encoding|collisions)|ddc_profile_example_.*|libzstd.*|Tests|Runner|Runner_runtime_deps|ProfilerInjector|ObfSymbols|TestSymbols.*|gtest.*|gmock.*|Continuous|Experimental|Nightly.*)$'
 $projects = @(
     Get-ChildItem $buildDir -Recurse -Filter '*.vcxproj' |
         Where-Object { $_.FullName -notmatch '-subbuild|CMakeFiles' } |
@@ -158,6 +183,7 @@ if ($changed.Count -gt 0) {
 # (e.g. Profiler/, Obfuscation/, licenses) comes from dd-win-prof's own install rules.
 $expectedInstalled = @(
     'bin/consumer.exe',
+    'bin/consumer-c.exe',
     'bin/dd-win-prof.dll',
     'include/dd-win-prof.h',
     'include/internal/error.h',

@@ -6,7 +6,7 @@
 #include "Log.h"
 namespace dd_win_prof {
 PprofAggregator::PprofAggregator(
-    std::span<const SampleValueType> types, int periodMs, ProfileEncodingApi api
+    std::span<const SampleValueType> types, ProfileEncodingApi api
 )
     : m_api(api) {
   std::vector<ddc_profile_value_type> config;
@@ -14,13 +14,8 @@ PprofAggregator::PprofAggregator(
     config.push_back(
         {{type.Name.data(), type.Name.size()}, {type.Unit.data(), type.Unit.size()}}
     );
-  if (ddc_profile_create(
-          config.data(),
-          config.size(),
-          static_cast<int64_t>(periodMs) * 1000000,
-          nullptr,
-          &m_profile
-      ) != DDC_PROFILE_OK)
+  if (ddc_profile_create(config.data(), config.size(), nullptr, &m_profile) !=
+      DDC_PROFILE_OK)
     Log::Error("C profile initialization failed");
 }
 PprofAggregator::~PprofAggregator() { ddc_profile_destroy(m_profile); }

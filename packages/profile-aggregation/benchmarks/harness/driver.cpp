@@ -143,7 +143,7 @@ struct Backend {
     ddc_profile_value_type types[] = {
         {ddc_profile_string_view_from_cstr("cpu-time"), ddc_profile_string_view_from_cstr("nanoseconds")},
         {ddc_profile_string_view_from_cstr("wall-time"), ddc_profile_string_view_from_cstr("nanoseconds")}};
-    ddc_profile_allocator allocator{&a,Allocator::alloc,Allocator::release}; check(ddc_profile_create(types,2,10000000,a.enabled ? &allocator : nullptr,&p)); }
+    ddc_profile_allocator allocator{&a,Allocator::alloc,Allocator::release}; check(ddc_profile_create(types,2,a.enabled ? &allocator : nullptr,&p)); }
   String string(const char* s) { ddc_profile_id id; check(ddc_profile_intern_string(p,ddc_profile_string_view_from_cstr(s),&id)); return id; }
   Function function() { ddc_profile_function f{}; ddc_profile_id id; check(ddc_profile_intern_function(p,&f,&id)); return id; }
   Location location(Function f, uint64_t address) { ddc_profile_location l{}; l.function=f; l.address=address; ddc_profile_id id; check(ddc_profile_intern_location(p,&l,&id)); return id; }

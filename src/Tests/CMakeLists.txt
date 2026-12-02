@@ -5,6 +5,7 @@ add_executable(Tests
     DynamicModuleTests.cpp
     PprofAggregatorTests.cpp
     ProfileExporterTests.cpp
+    UiHangProfileTests.cpp
     ProfilerShutdownTests.cpp
     ProfilingDataCallbackTests.cpp
     ProfilingErrorMessageTests.cpp
@@ -56,10 +57,10 @@ target_include_directories(Tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../dd-win-prof/include"
 )
 
-# Tests use the same C core as production, with no Rust test runtime.
+# Tests use the same C core as production; libdatadog is linked only when the
+# optional standalone HTTP exporter is enabled.
 target_link_libraries(Tests PRIVATE
     ddc::profiling
-    profile_exporter
     dd_win_prof_spdlog
     GTest::gtest
     dbghelp.lib
@@ -74,6 +75,15 @@ target_link_libraries(Tests PRIVATE
     ncrypt.lib
     windowsapp.lib
 )
+
+if(DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER)
+    target_sources(Tests PRIVATE ../dd-win-prof/StandaloneHttpExporterLibDatadog.cpp)
+    target_compile_definitions(Tests PRIVATE DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=1)
+    target_link_libraries(Tests PRIVATE dd_win_prof_libdatadog_static)
+else()
+    target_sources(Tests PRIVATE ../dd-win-prof/StandaloneHttpExporterDisabled.cpp)
+    target_compile_definitions(Tests PRIVATE DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=0)
+endif()
 
 # Link-time code generation (whole-program optimisation) in Release builds only.
 set_property(TARGET Tests PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)

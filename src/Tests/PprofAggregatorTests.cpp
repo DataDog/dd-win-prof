@@ -63,8 +63,8 @@ TEST_F(PprofAggregatorTest, InitializationWithEmptySampleTypes) {
   PprofAggregator a({});
   EXPECT_FALSE(a.IsInitialized());
 }
-TEST_F(PprofAggregatorTest, InitializationWithPeriod) {
-  PprofAggregator a(types, 10);
+TEST_F(PprofAggregatorTest, InitializationWithDefaultEncodingApi) {
+  PprofAggregator a(types, {});
   EXPECT_TRUE(a.IsInitialized());
 }
 TEST_F(PprofAggregatorTest, AddSampleWithRealLocationIds) {
@@ -199,7 +199,7 @@ TEST_F(PprofAggregatorTest, CustomSampleTypesPreserveRepeatedAndDistinctDefiniti
     definitions.push_back({"custom-" + std::to_string(i), "nanoseconds"});
   }
   definitions.push_back(definitions.front());
-  PprofAggregator aggregator(definitions, 7);
+  PprofAggregator aggregator(definitions);
   ASSERT_TRUE(aggregator.IsInitialized());
   definitions.clear();
   definitions.shrink_to_fit();
@@ -240,7 +240,7 @@ TEST_F(PprofAggregatorTest, CustomPeriodAndDefinitionsSurviveInputLifetimeAndRes
       {"wait-time", "count"},
       {"prototype-time", "nanoseconds"}
   };
-  PprofAggregator aggregator(definitions, 10);
+  PprofAggregator aggregator(definitions);
   ASSERT_TRUE(aggregator.IsInitialized());
   definitions.clear();
   definitions.shrink_to_fit();
@@ -265,7 +265,7 @@ TEST_F(PprofAggregatorTest, EmbeddedNulDefinitionsSurviveReset) {
       {std::string("wait\0time", 9), std::string("nano\0seconds", 12)},
       {"cpu-time", "nanoseconds"}
   };
-  PprofAggregator aggregator(definitions, 10);
+  PprofAggregator aggregator(definitions);
   ASSERT_TRUE(aggregator.IsInitialized());
   for (int cycle = 1; cycle <= 2; ++cycle) {
     ASSERT_TRUE(Record(aggregator));

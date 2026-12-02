@@ -9,24 +9,47 @@
   `r1viollet/prof-16455-extract-profile-core`. This includes encoded-stack caching
   from `9e9b88886edc6cc442bb47b12448ba6e3ecdf657`. The later cleanup commit changes
   tests/docs, not the production source, public header or vendors.
-- Current string-view API and Windows/host-validated revision:
-  `4e37730228b579860e0865cf6b8c3592666dc7ed`. Results for the retention and
-  string-view follow-ups are recorded separately below.
-- At the user's request, the build temporarily follows that producer branch.
-  TODO(PROF-16455): pin its final full SHA in `cmake/libdd-c.cmake` before release.
-  A local source override is never reset, fetched or modified by the build.
+- Released aggregation dependency: `DataDog/libdd-c` `v0.1.0`
+  (commit `df44f09e341ac3f53d4b9164b47b9ede0ff7af3c`), source archive
+  `libdd-c-v0.1.0-source.tar.gz`, verified SHA256
+  `4173337d6e17cd757e8025d559ad85ab3f627065f15d9b6688d8a48c6f8b823e`
+  (matches GitHub release asset digest and `SHA256SUMS`). `DataDog/libdd-c` is
+  public, so normal unauthenticated CMake `FetchContent` downloads and verifies
+  the release archive directly. `DD_WIN_PROF_LIBDD_C_SOURCE_DIR` remains the
+  local source override (never fetched, reset or modified).
+- Optional standalone HTTP exporter dependency: `DataDog/libdatadog` `v51.0.0`
+  (`libdatadog-x64-windows.zip`, verified SHA256
+  `f68c6f3b070883ce22c8e022741ee556e397b26b81d8c9617288f3c11b86e0f4`; `v51.0.1`
+  published zero release assets). Controlled by compile-time option
+  `DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER` (`ON` by default for top-level
+  standalone builds, `OFF` by default for embedded/SDK consumers).
+- Prior branch-tracking validation revision:
+  `4e37730228b579860e0865cf6b8c3592666dc7ed`. Results for the retention,
+  string-view and main-sync follow-ups are recorded separately below.
 
 `dd-win-prof` and its internal native tests privately link `ddc::profiling` and
 include `ddc/profiling.h`. The dependency is compiled as C11 PIC source with its
-private, namespaced vendors and the enclosing build's MSVC CRT selection. No Rust,
-prebuilt libdd-c package, extra third-party runtime DLL or dependency headers are
-part of the public profiler interface or installed CMake target.
+private, namespaced vendors and the enclosing build's MSVC CRT selection.
+When `DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=ON`, `StandaloneHttpExporterLibDatadog.cpp`
+is the sole translation unit that includes `datadog/common.h` and
+`datadog/profiling.h`; `dd-win-prof` privately links `dd_win_prof_libdatadog_static`
+and passes `libdd-c`-generated Zstd bytes directly to
+`ddog_prof_EncodedProfile_from_bytes` and `ddog_prof_Exporter_send_blocking`
+(which attaches `profile.buffer` directly as `profile.pprof` with no aggregation,
+pprof reconstruction or re-encoding; intake detects Zstd via magic bytes).
+The superseded `packages/profile-exporter` C/WinHTTP transport is removed.
 
-The copied engine, its `pa_*` header/vendors, and core-only tests are removed.
-Windows capture, symbolication, persistent symbol metadata, generation-local ID
-caches, context translation, callback ownership/lifecycle, and C/WinHTTP transport
-remain here. Dependency tests are opt-in and run from libdd-c, not a duplicate suite.
-The release install includes libdd-c notices and all its transitive license texts.
+When `DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=OFF` (SDK/embedded builds),
+`cmake/libdatadog.cmake` is not included: no `libdatadog` archive is fetched,
+configured, compiled, statically/dynamically linked, copied, installed or
+exported. `StandaloneHttpExporterDisabled.cpp` is compiled instead and SDK
+delivery uses only the C callback.
+
+No prebuilt `libdd-c` package, extra third-party runtime DLL or dependency
+headers are part of the public profiler interface or installed CMake target.
+The release install includes `libdd-c` notices and all its transitive license
+texts (`licenses/libdd-c`), plus `licenses/libdatadog` only when
+`DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=ON`.
 
 ## Approved behavior change
 
@@ -45,12 +68,54 @@ There is still exactly one reset on the native export path, including failed
 serialization, sink/callback or HTTP delivery. No retry, queue or replay is added.
 C++ output sinks catch exceptions and discard partial frames.
 
-Existing conventions intentionally retained, not fixed here:
+Existing conventions and `libdd-c` `v0.1.0` behavior:
 
-- `ProfileExporter` supplies a 10 ms emitted period even when capture is configured
-  differently. The aggregator's explicit nondefault periods still survive resets.
+- `libdd-c` `v0.1.0` (`3f67947`, PR #23) removed `period` from
+  `ddc_profile_create` and intentionally omits `period`/`period_type` from
+  emitted pprof output. `PprofAggregator`, tests, Python wire checks and
+  `e2e-tests/profile-check` are updated accordingly; baseline equivalence
+  comparison clears `period`/`period_type` on pre-`v0.1.0` baseline fixtures
+  after verifying the candidate omits them.
 - The adapter uses `timestamp != 0` as presence. The core supports explicit epoch
   zero, but the adapter does not express it.
+
+### Release v0.1.0 + optional libdatadog v51.0.0 standalone exporter
+
+Changes on top of the uncommitted `3d62818` merge:
+
+- `cmake/libdd-c.cmake` pins `libdd-c` `v0.1.0` source release archive with
+  verified SHA256 `4173337d6e17cd757e8025d559ad85ab3f627065f15d9b6688d8a48c6f8b823e`,
+  preserving `DD_WIN_PROF_LIBDD_C_SOURCE_DIR`.
+- `CMakeLists.txt` adds `DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER` (`ON` when
+  top-level, `OFF` when consumed via `FetchContent`/`add_subdirectory`).
+- `cmake/libdatadog.cmake` (included only when
+  `DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=ON`) pins `libdatadog` `v51.0.0`
+  `libdatadog-x64-windows.zip` with verified SHA256
+  `f68c6f3b070883ce22c8e022741ee556e397b26b81d8c9617288f3c11b86e0f4`, with
+  optional `DD_WIN_PROF_LIBDATADOG_SOURCE_DIR` override.
+- `src/dd-win-prof/StandaloneHttpExporter.{h,LibDatadog.cpp,Disabled.cpp}`
+  isolates `libdatadog` behind a private export-only boundary using
+  `ddog_prof_EncodedProfile_from_bytes` and `ddog_prof_Exporter_send_blocking`.
+  `packages/profile-exporter` is removed.
+- `e2e-tests/consumer/CMakeLists.txt` explicitly sets
+  `DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER OFF`. `scripts/test-consumer.ps1` and
+  `e2e-tests/validate-c-aggregation.ps1` validate standalone and exporter-free
+  SDK builds separately, including `.vcxproj` link/compile inputs, `_deps`,
+  binary symbol/import/export scans, install trees and exported CMake targets.
+- `dd-sdk-cpp/cmake/profiler.cmake` (dirty checkout, not modified here) must be
+  updated to set `DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER OFF` before
+  `FetchContent_MakeAvailable(dd-win-prof)` and remove the unconditional
+  `install(FILES "$<TARGET_FILE:dd_win_prof_libdatadog_dynamic>" ...)`.
+
+Local host checks passed against `DataDog/libdd-c` `v0.1.0` via both normal
+unauthenticated `FetchContent` and the extracted verified tarball:
+
+- 9/9 CTest (`bench_core` harness invariants + all 7 `libdd-c` v0.1.0 tests and
+  C/C++ examples) via unauthenticated `FetchContent` (`URL` + `URL_HASH SHA256`).
+- `go vet` and `GOOS=windows GOARCH=amd64 CGO_ENABLED=0` cross-build of
+  `e2e-tests/profile-check`.
+- 8/8 `test_validate_ui_hangs.py` unit tests and `clang-format` clean on all
+  modified/added C++ files.
 
 ## String retention follow-up
 
@@ -108,15 +173,61 @@ lists and no stale IDs on the next export. Callback delivery still discards
 these HTTP-only records.
 
 The original 234-test results apply before that merge. The later 246-test run
-includes its nine upstream tests plus three retention tests. Newer main changes,
-including `3d62818` (stable C callback API) and `f2b8b52` (UI-hang duration profiles),
-are not merged into this branch.
+includes its nine upstream tests plus three retention tests. Those results predate
+the local synchronization below.
+
+### Local main synchronization, Windows validated
+
+An uncommitted merge of main `3d62818` onto `bd28c90` resolves the stable C callback
+API and preceding `f2b8b52` UI-hang duration changes against the libdd-c exporter:
+
+- Callback descriptors include `struct_size`, borrowed synchronous byte spans,
+  opaque results, timestamps, final flags and zeroed reserved bytes. The exporter
+  passes caller userdata; C++ consumers copy bytes before returning.
+- The three string-retention tests retain the ten-successful-reset policy.
+  Failure coverage uses serialization/sink errors rather than throwing callbacks,
+  which the C callback contract forbids.
+- The native-capture checker expects the fifth `ui-hang-time` sample column. The
+  source consumer phase builds and runs both C11 and C++17 consumers before
+  installing them. Existing Python discovery includes the upstream UI-hang wire
+  checks.
+
+Local checks pass: 9/9 host dependency/example checks, eight UI-hang validator
+unit tests, offline `go vet`, Windows/amd64 checker cross-build, formatting and
+whitespace checks. Local logs are under `build-libdd-c-main-sync/`.
+
+Windows job `20261119T173819Z-run-script-dd-win-prof-8bac3c7c` passed against
+uncommitted consumer tree `de0d641db8b9befc10c3395f6c8e69c604e70356` and producer
+`4e37730228b579860e0865cf6b8c3592666dc7ed`:
+
+- 245/245 native Release and 245/245 MSVC ASan tests, with zero failures, errors
+  or disabled tests. All three retention policy tests ran in both configurations.
+- Seven dependency/example checks, exporter protocol and 23 Python checks,
+  including the upstream UI-hang wire checks.
+- C11 and C++17 source, installed and downstream consumers; callback capture;
+  both dependency archives' namespace/CRT and DLL surface audits.
+- WinHTTP loopback/failure cases, standalone/RUM captures, UI-hang sleep/wait/CPU
+  duration profiles and restart. All six decoded baseline/candidate fixtures match.
+
+The initial job `20261119T173135Z-run-script-dd-win-prof-8a7ce846` stopped compiling
+`Tests`: an HTTP failure-seam test still passed its encoding API as argument five,
+now reserved for callback userdata. Adding the missing null userdata argument was
+the only source change before the passing rerun. The rerun reused isolated build
+directories but reran every validation phase, not `-RemainingChecksOnly`.
+
+Evidence is under
+`winshare/artifacts/prof-16455-libdd-c-main-3d62818-20261119-rerun/`: source/tool
+manifests, native/ASan XML, captures and `validation.log`. The complete worker log
+is `winshare/worker/logs/20261119T173819Z-run-script-dd-win-prof-8bac3c7c.log`.
+Only documentation updates follow that tested tree. Previous Windows evidence
+and checker binaries are unchanged. The merge is not committed or published;
+GitHub CI credentials remain unchanged.
 
 ## Build
 
-libdd-c is currently internal. Normal fetching requires authorized GitHub
-credentials, including cross-repository access in CI. The installed consumer
-does not fetch it.
+`DataDog/libdd-c` is public. Normal fetching downloads and SHA256-verifies the
+`v0.1.0` source release archive without GitHub credentials. The installed
+consumer does not fetch it.
 
 Normal source fetch (Visual Studio 2022 x64):
 
@@ -234,11 +345,12 @@ Evidence is under `winshare/artifacts/prof-16455-libdd-c-api-4e37730-20261119-re
 `validation.log`, source/tool manifests, CRT inventories, native/ASan XML and
 captures. Worker logs use the job IDs above under `winshare/worker/logs/`.
 
-GitHub CI is not green: its preceding run `43845705637` failed during configuration
-because it could not authenticate cloning private `DataDog/libdd-c`, including in
-the format job before formatting ran. Cross-repository CI credentials are unchanged.
-PR #95 also conflicts with the newer main changes noted above; resolving that merge
-is separate from this API update. No live intake or performance result is claimed.
+GitHub CI was not established green for that update: its preceding run
+`43845705637` failed during configuration because it could not authenticate cloning
+private `DataDog/libdd-c`, including in the format job before formatting ran.
+Cross-repository CI credentials are unchanged. Published PR #95 remained in
+conflict with newer main; the local resolution above has not been published.
+No live intake or performance result is claimed.
 
 ### Results recorded 2026-11-16 (original pre-main integration)
 

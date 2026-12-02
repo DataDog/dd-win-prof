@@ -61,12 +61,13 @@ To omit obfuscation tools from the build, pass `-DDD_WIN_PROF_BUILD_OBFUSCATION=
 | `DD_WIN_PROF_BUILD_RUNNER` | The Runner test application |
 | `DD_WIN_PROF_BUILD_INJECTOR` | The ProfilerInjector utility |
 | `DD_WIN_PROF_BUILD_OBFUSCATION` | The obfuscation tools (requires the DIA SDK) |
+| `DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER` | Standalone HTTP exporter via `libdatadog` (ON for top-level builds, OFF for embedded/SDK consumers) |
 
 Outputs are also staged into `src/reference` in development mode, or whenever the Runner is built (it consumes that directory). `DD_WIN_PROF_BUILD_INSTALL` (default: top-level only) controls all install rules: the release-package layout and the ObfSymbols install. Set any of these explicitly to override the umbrella.
 
 A project that only needs the profiler library can therefore just do `FetchContent_MakeAvailable(dd-win-prof)`: it won't download GoogleTest, define test/tool targets, write into dd-win-prof's source tree, or add install rules. Consumers that need the runtime DLLs next to their own binaries should use `dd_win_prof_copy_runtime_deps()` rather than reading `src/reference`, which is no longer populated for them. Opting a consumer into `DD_WIN_PROF_BUILD_TESTS=ON` also brings in GoogleTest and CTest's cache entries.
 
-Only `src/dd-win-prof/include/` (which holds the public `dd-win-prof.h`) is on the include path of projects that link the `dd-win-prof` target; keep anything else out of that directory. Implementation dependencies (`ddc::profiling`, `profile_exporter`, `dd_win_prof_spdlog`) are private to the DLL. Exporter protocol tests and the WinHTTP probe are opt-in with `PE_BUILD_TESTS=ON`; they are not built for SDK consumers. The CI job "Consume as dependency" (`scripts/test-consumer.ps1`) builds a small project against dd-win-prof, exports and installs the target as the README describes, builds a second project against that installed export, and fails if any of this regresses; run it locally with `.\scripts\test-consumer.ps1`.
+Only `src/dd-win-prof/include/` (which holds the public and SDK-private C headers) is on the include path of projects that link the `dd-win-prof` target; keep anything else out of that directory. Implementation dependencies (`ddc::profiling`, `dd_win_prof_spdlog`, and `dd_win_prof_libdatadog_static` only when `DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=ON`) are private to the DLL. Embedded/SDK consumers must set `DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=OFF` so `libdatadog` is neither fetched, compiled, linked, nor installed. The CI job "Consume as dependency" (`scripts/test-consumer.ps1`) builds C11 and C++17 projects against dd-win-prof, exports and installs the target as the README describes, builds both languages against that installed export, and fails if any of this regresses; run it locally with `.\scripts\test-consumer.ps1`.
 
 To open the project in Visual Studio, use the helper script:
 

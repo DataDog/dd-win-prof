@@ -34,6 +34,11 @@ option(DD_WIN_PROF_BUILD_OBFUSCATION "Build obfuscation tools (requires DIA SDK)
 # to ON for the top-level project.
 option(DD_WIN_PROF_BUILD_INSTALL "Enable install targets" ${DD_WIN_PROF_IS_TOPLEVEL})
 
+# Standalone HTTP profile exporter (fetches and privately links libdatadog).
+# Enabled by default for top-level standalone builds; disabled by default for
+# embedded/SDK consumers, which deliver profiles via the C callback.
+option(DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER "Enable standalone HTTP profile exporter (uses libdatadog)" ${DD_WIN_PROF_IS_TOPLEVEL})
+
 # Enable MSVC AddressSanitizer for the whole project (compiler + linker).
 # Mostly intended for unit tests in CI; see src/Tests/CMakeLists.txt for the
 # runtime DLL deployment that lets Tests.exe actually launch with ASan on.
@@ -69,7 +74,9 @@ include(cmake/asan.cmake)
 dd_win_prof_setup_asan()
 
 include(cmake/libdd-c.cmake)
-add_subdirectory(packages/profile-exporter)
+if(DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER)
+    include(cmake/libdatadog.cmake)
+endif()
 add_subdirectory(src)
 
 if(DD_WIN_PROF_BUILD_OBFUSCATION)

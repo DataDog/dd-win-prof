@@ -69,9 +69,9 @@ class ProfileSerializationTests(unittest.TestCase):
             strings = profile.string_table
             self.assertEqual(
                 (strings[profile.period_type.type], strings[profile.period_type.unit]),
-                expected[0],
+                ("", ""),
             )
-            self.assertEqual(profile.period, 10_000_000)
+            self.assertEqual(profile.period, 0)
 
     def test_sample_values_are_not_replayed_after_reset(self):
         for cycle in (1, 2):
@@ -98,9 +98,9 @@ class WideDefinitionSerializationTests(unittest.TestCase):
             strings = profile.string_table
             self.assertEqual(
                 (strings[profile.period_type.type], strings[profile.period_type.unit]),
-                expected[0],
+                ("", ""),
             )
-            self.assertEqual(profile.period, 7_000_000)
+            self.assertEqual(profile.period, 0)
             self.assertEqual(
                 [list(sample.value) for sample in profile.sample],
                 [[11 * column * cycle for column in range(1, 8)]],
@@ -115,8 +115,8 @@ class EmbeddedNulSerializationTests(unittest.TestCase):
         for profile in profiles.values():
             self.assertEqual(type_pairs(profile), [("wait\0time", "nano\0seconds"), ("cpu-time", "nanoseconds")])
             strings = profile.string_table
-            self.assertEqual((strings[profile.period_type.type], strings[profile.period_type.unit]), ("wait\0time", "nano\0seconds"))
-            self.assertEqual(profile.period, 10_000_000)
+            self.assertEqual((strings[profile.period_type.type], strings[profile.period_type.unit]), ("", ""))
+            self.assertEqual(profile.period, 0)
             self.assertEqual([list(sample.value) for sample in profile.sample], [[7, 11]])
 
 
@@ -131,6 +131,6 @@ class ExporterCustomSerializationTests(unittest.TestCase):
         for name, profile in profiles.items():
             self.assertEqual(type_pairs(profile), [("wait\0time", "nano\0seconds"), ("cpu-time", "count")])
             strings = profile.string_table
-            self.assertEqual((strings[profile.period_type.type], strings[profile.period_type.unit]), ("wait\0time", "nano\0seconds"))
-            self.assertEqual(profile.period, 10_000_000)
+            self.assertEqual((strings[profile.period_type.type], strings[profile.period_type.unit]), ("", ""))
+            self.assertEqual(profile.period, 0)
             self.assertEqual([list(sample.value) for sample in profile.sample], [[1_000_000, 1]] if name.startswith("http") else [])

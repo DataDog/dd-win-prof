@@ -40,13 +40,19 @@ func capture(directory string) {
 	require(json.Unmarshal(data, &metadata) == nil, "invalid callback metadata")
 	require(metadata.Callbacks == 1 && metadata.Final, "expected one final callback")
 	p := read(filepath.Join(directory, "callback.zst.pprof"))
-	expected := [][2]string{{"cpu-time", "nanoseconds"}, {"cpu-samples", "count"}, {"wall-time", "nanoseconds"}, {"wait-time", "nanoseconds"}}
+	expected := [][2]string{
+		{"cpu-time", "nanoseconds"},
+		{"cpu-samples", "count"},
+		{"wall-time", "nanoseconds"},
+		{"wait-time", "nanoseconds"},
+		{"ui-hang-time", "nanoseconds"},
+	}
 	var definitions [][2]string
 	for _, definition := range p.SampleType {
 		definitions = append(definitions, [2]string{definition.Type, definition.Unit})
 	}
 	require(reflect.DeepEqual(definitions, expected), "unexpected ordered sample definitions: %v", definitions)
-	require(p.PeriodType != nil && p.PeriodType.Type == expected[0][0] && p.PeriodType.Unit == expected[0][1] && p.Period == 10_000_000, "unexpected period")
+	require(p.Period == 0 && (p.PeriodType == nil || (p.PeriodType.Type == "" && p.PeriodType.Unit == "")), "expected omitted period/period_type in libdd-c v0.1.0, got period=%d period_type=%+v", p.Period, p.PeriodType)
 	require(p.TimeNanos == metadata.StartMS*1_000_000, "callback/profile start mismatch")
 	require(p.DurationNanos == (metadata.EndMS-metadata.StartMS)*1_000_000 && p.DurationNanos > 0, "callback/profile duration mismatch")
 	require(len(p.Sample) > 0 && len(p.Mapping) > 0 && len(p.Function) > 0 && len(p.Location) > 0, "missing profile tables")
@@ -75,9 +81,17 @@ func compare(before, after string) {
 	other, err := filepath.Glob(filepath.Join(after, "*.pprof"))
 	require(err == nil && len(other) == len(files), "fixture count mismatch")
 	for _, path := range files {
+		baseline := read(path)
+		candidate := read(filepath.Join(after, filepath.Base(path)))
+		// libdd-c v0.1.0 intentionally omits pprof period/period_type (#23).
+		// Verify the candidate omits them, then clear them on the pre-v0.1.0
+		// baseline before comparing the remaining canonicalized protobuf.
+		require(candidate.Period == 0 && (candidate.PeriodType == nil || (candidate.PeriodType.Type == "" && candidate.PeriodType.Unit == "")), "candidate must omit period/period_type: %s", filepath.Base(path))
+		baseline.Period = 0
+		baseline.PeriodType = nil
 		var a, b bytes.Buffer
-		require(read(path).WriteUncompressed(&a) == nil, "cannot canonicalize baseline")
-		require(read(filepath.Join(after, filepath.Base(path))).WriteUncompressed(&b) == nil, "cannot canonicalize candidate")
+		require(baseline.WriteUncompressed(&a) == nil, "cannot canonicalize baseline")
+		require(candidate.WriteUncompressed(&b) == nil, "cannot canonicalize candidate")
 		require(bytes.Equal(a.Bytes(), b.Bytes()), "decoded protobuf differs: %s", filepath.Base(path))
 		fmt.Printf("PASS: prof-correctness decoded baseline/candidate equality: %s\n", filepath.Base(path))
 	}

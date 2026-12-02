@@ -10,23 +10,29 @@
 
 Implementation of a Windows CPU profiler
 
-## PROF-16455 experimental branch
+## PROF-16455 libdd-c integration
 
-Aggregation, interning and streaming Zstd pprof encoding use the source-built
-[libdd-c profiling core](https://github.com/DataDog/libdd-c/tree/r1viollet/prof-16455-extract-profile-core/profiling)
-through its public `ddc::profiling` target in both delivery modes. Native capture
-is capped at 256 frames to match the optimized core (previously 512).
-See [integration/build/validation instructions](docs/libdd-c-integration.md).
-`packages/profile-aggregation` now contains historical evidence and a public-API
+Aggregation, interning and streaming Zstd pprof encoding use the released
+`DataDog/libdd-c` `v0.1.0` source archive through its public `ddc::profiling`
+target in both delivery modes. Native capture is capped at 256 frames to match
+the optimized core (previously 512). See
+[integration/build/validation instructions](docs/libdd-c-integration.md).
+`packages/profile-aggregation` contains historical evidence and a public-API
 benchmark harness, not a second aggregation implementation.
-SDK callback bytes are **Zstd, not LZ4**. No libdatadog runtime is required.
-Standalone HTTP now uses an [experimental pure-C WinHTTP exporter](packages/profile-exporter/README.md).
-It sends the existing Zstd bytes synchronously, without Rust or a second compression pass.
-Existing agent/agentless settings apply. Callback delivery does not create or invoke the
-HTTP exporter; MSVC delay-loads the system WinHTTP DLL only when HTTP is used.
-Local-debug capture also works with HTTP export disabled. This transport is not
-production-qualified. Real intake acceptance and backend indexing still require validation.
-See package documentation for tests, limitations and licensing.
+SDK callback bytes are **Zstd, not LZ4**.
+
+Standalone HTTP export is controlled at compile time by
+`DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER` (`ON` by default for top-level builds,
+`OFF` by default for embedded/SDK consumers):
+
+- **Standalone (`DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=ON`)**: privately links
+  `libdatadog` `v51.0.0` behind `StandaloneHttpExporter` and passes
+  `libdd-c`-generated Zstd bytes directly to `ddog_prof_EncodedProfile_from_bytes`
+  and `ddog_prof_Exporter_send_blocking`, without libdatadog aggregation or
+  re-encoding. Existing agent/agentless settings apply.
+- **SDK (`DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=OFF`)**: excludes `libdatadog`
+  entirely (no fetching, configuring, compiling, linking, copying, installation,
+  or exported dependencies). Delivery uses the C callback only.
 
 
 ## Usage : how to profile your 64-bit Windows application

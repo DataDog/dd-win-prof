@@ -8,19 +8,21 @@
 
 #include "Configuration.h"
 #include "PprofAggregator.h"
+#include "ProfilingErrorCode.h"
 #include "RumContext.h"
 #include "Sample.h"
+#include "StandaloneHttpExporter.h"
 #include "Symbolication.h"
 #include "TagsHelper.h"
 #include "internal/dd-win-rum-private.h"
-#include "profile_exporter.h"
 class ProfileExporter {
  public:
   ProfileExporter(
       Configuration*,
       std::span<const SampleValueType>,
       IRumRecordProvider* = nullptr,
-      ProfilingDataCallback = {},
+      ProfilingDataCallback = nullptr,
+      void* callbackUserData = nullptr,
       dd_win_prof::ProfileEncodingApi = {}
   );
   ~ProfileExporter();
@@ -30,9 +32,8 @@ class ProfileExporter {
   void Cleanup(bool skipExporterCleanup = false);
   bool IsInitialized() const { return _initialized; }
   void SetRumApplicationId(const std::string& id) { _rumApplicationId = id; }
-  static std::string SerializeRumRecordsToJson(
-      const std::vector<RumViewRecord>&, const std::vector<RumSessionRecord>&
-  );
+  static std::string
+  SerializeRumRecordsToJson(const std::vector<RumViewRecord>&, const std::vector<RumSessionRecord>&);
   static void EscapeJsonString(std::ostream&, const std::string&);
   static tags BuildRumTags(
       const std::string& applicationId,
@@ -46,34 +47,26 @@ class ProfileExporter {
 
  private:
   bool InitializeHttpExporter();
-  bool SendHttp(
-      const std::vector<uint8_t>&,
-      const std::string&,
-      int64_t,
-      int64_t,
-      const std::vector<std::string>&,
-      const std::vector<std::string>&
-  );
+  bool
+  SendHttp(const std::vector<uint8_t>&, const std::string&, int64_t, int64_t, const std::vector<std::string>&, const std::vector<std::string>&);
   bool InternSampleLabels();
   std::optional<ddc_profile_id> InternLocation(uint64_t);
   std::optional<ddc_profile_id> CreateLabelSet(
       const std::shared_ptr<ThreadInfo>&, const RumViewContext&, UiHangSampleKind
   );
   bool ReportError(ProfilingErrorCode, bool);
-  bool DeliverProfilingData(ProfilingData);
+  bool DeliverProfilingData(const ProfilingData&);
   std::string CollectRumRecordsJson(
       bool discard,
       std::vector<std::string>& sessionIds,
       std::vector<std::string>& viewIds
   );
   void WriteDebugFiles(const std::vector<uint8_t>&, const std::string&, int64_t);
-  std::unique_ptr<pe_exporter, decltype(&pe_exporter_destroy)> _httpExporter{
-      nullptr, pe_exporter_destroy
-  };
-  tags _httpTags;
+  std::unique_ptr<dd_win_prof::StandaloneHttpExporter> _httpExporter;
   Configuration* _pConfiguration;
   std::vector<SampleValueType> _sampleTypeDefinitions;
   ProfilingDataCallback _profilingDataCallback;
+  void* _profilingDataCallbackUserData;
   dd_win_prof::ProfileEncodingApi _encodingApi;
   IRumRecordProvider* _pRumRecordProvider;
   bool _initialized = false;
@@ -90,7 +83,6 @@ class ProfileExporter {
   ddc_profile_label _processLabel{}, _uiHangTrueLabel{}, _uiHangFalseLabel{};
   ddc_profile_id _threadKey = 0, _nameKey = 0, _viewKey = 0, _endpointKey = 0;
   uint32_t _currentExportId = 0;
-  unsigned _consecutiveErrors = 0;
   unsigned _resetsSinceStringClear = 0;
   std::chrono::system_clock::time_point _profileStartTime;
   std::vector<RumViewRecord> _viewRecordsBuffer;

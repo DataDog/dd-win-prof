@@ -22,7 +22,7 @@ jobs:
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: .deps
-        key: deps-${{ hashFiles('src/CMakeLists.txt') }}
+        key: deps-${{ hashFiles('src/CMakeLists.txt', 'cmake/libdd-c.cmake', 'cmake/libdatadog.cmake') }}
 
     - name: Configure CMake
       run: cmake -G "Visual Studio 17 2022" -A x64 -B build -DDD_WIN_PROF_BUILD_OBFUSCATION=ON -DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.deps
@@ -54,22 +54,6 @@ jobs:
     - name: Install Python dependencies
       if: matrix.configuration == 'Release'
       run: pip install -r src/integration-tests/requirements.txt
-
-    - name: Test experimental C exporter
-      if: matrix.configuration == 'Release'
-      shell: pwsh
-      timeout-minutes: 5
-      run: |
-        cmake -S packages/profile-exporter -B build-profile-exporter -G "Visual Studio 17 2022" -A x64
-        if ($LASTEXITCODE -ne 0) { throw 'Exporter configure failed' }
-        cmake --build build-profile-exporter --config Release
-        if ($LASTEXITCODE -ne 0) { throw 'Exporter build failed' }
-        ctest --test-dir build-profile-exporter -C Release --output-on-failure
-        if ($LASTEXITCODE -ne 0) { throw 'Exporter protocol tests failed' }
-        python packages/profile-exporter/tests/mock_intake.py --probe build-profile-exporter/Release/exporter_probe.exe --output build-profile-exporter/received.zst.pprof
-        if ($LASTEXITCODE -ne 0) { throw 'Exporter WinHTTP mock failed' }
-        python packages/profile-exporter/tests/mock_intake.py --decode build-profile-exporter/received.zst.pprof
-        if ($LASTEXITCODE -ne 0) { throw 'Exporter fixture decode failed' }
 
     - name: Run integration tests
       if: matrix.configuration == 'Release'
@@ -180,7 +164,7 @@ jobs:
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: .deps
-        key: deps-ninja-asan-${{ hashFiles('src/CMakeLists.txt') }}
+        key: deps-ninja-asan-${{ hashFiles('src/CMakeLists.txt', 'cmake/libdd-c.cmake', 'cmake/libdatadog.cmake') }}
 
     # Sets up the MSVC Developer environment so that VCToolsInstallDir is
     # exported (used by CMake to locate the ASan runtime DLL) and so that
@@ -255,7 +239,7 @@ jobs:
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: .deps
-        key: deps-consumer-${{ hashFiles('src/CMakeLists.txt', 'e2e-tests/consumer/CMakeLists.txt') }}
+        key: deps-consumer-${{ hashFiles('src/CMakeLists.txt', 'cmake/libdd-c.cmake', 'e2e-tests/consumer/CMakeLists.txt') }}
 
     - name: Build and check a consuming project
       run: pwsh scripts/test-consumer.ps1 -FetchContentBaseDir "${{ github.workspace }}/.deps"
@@ -271,7 +255,7 @@ jobs:
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: .deps
-        key: deps-${{ hashFiles('src/CMakeLists.txt') }}
+        key: deps-${{ hashFiles('src/CMakeLists.txt', 'cmake/libdd-c.cmake', 'cmake/libdatadog.cmake') }}
 
     - name: Install clang-format 20
       run: choco install llvm --version=20.1.8 -y --no-progress

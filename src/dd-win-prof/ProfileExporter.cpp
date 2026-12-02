@@ -26,11 +26,13 @@ ProfileExporter::ProfileExporter(
     std::span<const SampleValueType> types,
     IRumRecordProvider* rum,
     ProfilingDataCallback callback,
+    void* callbackUserData,
     dd_win_prof::ProfileEncodingApi api
 )
     : _pConfiguration(config),
       _sampleTypeDefinitions(types.begin(), types.end()),
-      _profilingDataCallback(std::move(callback)),
+      _profilingDataCallback(callback),
+      _profilingDataCallbackUserData(callbackUserData),
       _encodingApi(api),
       _pRumRecordProvider(rum) {
   if (config) {
@@ -46,18 +48,24 @@ ProfileExporter::ProfileExporter(
     );
   }
 }
-ProfileExporter::~ProfileExporter() { Cleanup(); }
-void ProfileExporter::Cleanup(bool) {
+ProfileExporter::~ProfileExporter() {
+  if (_initialized) {
+    Cleanup(true);
+  }
+}
+void ProfileExporter::Cleanup(bool skipExporterCleanup) {
   _initialized = false;
-  _httpExporter.reset();
-  _httpTags.clear();
-  _consecutiveErrors = 0;
+  if (_httpExporter) {
+    _httpExporter->Cleanup(skipExporterCleanup);
+    _httpExporter.reset();
+  }
   _resetsSinceStringClear = 0;
   _aggregator.reset();
   _symbolication.reset();
   _persistentSymbolCache.clear();
   _currentExportLocationCache.clear();
-  _profilingDataCallback = {};
+  _profilingDataCallback = nullptr;
+  _profilingDataCallbackUserData = nullptr;
 }
 bool ProfileExporter::Initialize() {
   if (_initialized) return true;
@@ -70,7 +78,7 @@ bool ProfileExporter::Initialize() {
         ))
       return false;
     _aggregator = std::make_unique<dd_win_prof::PprofAggregator>(
-        _sampleTypeDefinitions, 10, _encodingApi
+        _sampleTypeDefinitions, _encodingApi
     );
     _resetsSinceStringClear = 0;
     if (!_aggregator->IsInitialized() || !InternSampleLabels()) return false;
@@ -82,9 +90,6 @@ bool ProfileExporter::Initialize() {
     return false;
   }
 }
-namespace {
-pe_slice Bytes(std::string_view s) { return {s.data(), s.size()}; }
-}  // namespace
 bool ProfileExporter::InitializeHttpExporter() {
   if (!_pConfiguration || !_pConfiguration->ValidateTransportConfig()) return false;
   const auto& c = *_pConfiguration;
@@ -96,27 +101,15 @@ bool ProfileExporter::InitializeHttpExporter() {
       host = "[" + host + "]";
     endpoint = "http://" + host + ":" + std::to_string(c.GetAgentPort());
   }
-  pe_config config{
-      Bytes(endpoint),
-      Bytes(c.GetApiKey()),
-      Bytes(DLL_NAME),
-      Bytes(PROFILER_VERSION_STRING),
-      10000,
-      c.IsAgentless()
-  };
-  pe_exporter* exporter = nullptr;
-  pe_result result{};
-  if (pe_exporter_create(&config, &exporter, &result) != PE_OK) {
-    Log::Error(
-        "Experimental HTTP exporter initialization failed: ",
-        result.status,
-        ", system error: ",
-        result.system_error
-    );
-    return false;
-  }
-  _httpExporter.reset(exporter);
-  _httpTags = {
+  dd_win_prof::StandaloneHttpExporterConfig exporterConfig{};
+  exporterConfig.endpoint = std::move(endpoint);
+  exporterConfig.apiKey = c.GetApiKey();
+  exporterConfig.libraryName = DLL_NAME;
+  exporterConfig.libraryVersion = PROFILER_VERSION_STRING;
+  exporterConfig.family = "windows";
+  exporterConfig.timeoutMs = 10000;
+  exporterConfig.agentless = c.IsAgentless();
+  exporterConfig.stableTags = {
       {"language", "native"},
       {"runtime-id", ddprof::Uuid().to_string()},
       {"profiler_version", PROFILER_VERSION_STRING},
@@ -124,7 +117,8 @@ bool ProfileExporter::InitializeHttpExporter() {
       {"runtime_os", "windows"}
   };
   auto add = [&](std::string key, std::string value) {
-    if (!value.empty()) _httpTags.emplace_back(std::move(key), std::move(value));
+    if (!value.empty())
+      exporterConfig.stableTags.emplace_back(std::move(key), std::move(value));
   };
   add("service", c.GetServiceName());
   add("env", c.GetEnvironment());
@@ -142,8 +136,7 @@ bool ProfileExporter::InitializeHttpExporter() {
   std::string description, driverVersion, date, name, chip;
   uint64_t ram = 0;
   int device = 0;
-  while (
-      GetGpuFromRegistry(device, description, driverVersion, date, name, chip, ram)
+  while (GetGpuFromRegistry(device, description, driverVersion, date, name, chip, ram)
   ) {
     const auto index = std::to_string(device++);
     if (description.empty() && name.empty()) continue;
@@ -158,8 +151,11 @@ bool ProfileExporter::InitializeHttpExporter() {
   uint64_t total = 0, available = 0;
   uint32_t load = 0;
   if (GetMemoryInfo(total, available, load)) add("ram_size", std::to_string(total));
-  _httpTags.insert(_httpTags.end(), c.GetUserTags().begin(), c.GetUserTags().end());
-  return true;
+  exporterConfig.stableTags.insert(
+      exporterConfig.stableTags.end(), c.GetUserTags().begin(), c.GetUserTags().end()
+  );
+  _httpExporter = dd_win_prof::CreateStandaloneHttpExporter(exporterConfig);
+  return static_cast<bool>(_httpExporter);
 }
 tags ProfileExporter::BuildRumTags(
     const std::string& applicationId,
@@ -185,42 +181,13 @@ bool ProfileExporter::SendHttp(
     const std::vector<std::string>& rumViewIds
 ) {
   try {
-    auto tags = _httpTags;
-    tags.emplace_back("profile_seq", std::to_string(_currentExportId));
-    tags.emplace_back("pid", std::to_string(::GetCurrentProcessId()));
+    tags additionalTags;
+    additionalTags.emplace_back("profile_seq", std::to_string(_currentExportId));
+    additionalTags.emplace_back("pid", std::to_string(::GetCurrentProcessId()));
     for (auto& tag : BuildRumTags(_rumApplicationId, rumSessionIds, rumViewIds))
-      tags.push_back(std::move(tag));
-    std::vector<pe_tag> borrowed;
-    borrowed.reserve(tags.size());
-    for (const auto& [key, value] : tags)
-      borrowed.push_back({Bytes(key), Bytes(value)});
-    pe_profile profile{
-        {bytes.data(), bytes.size()},
-        start,
-        end,
-        borrowed.data(),
-        borrowed.size(),
-        Bytes(rum),
-        nullptr,
-        0
-    };
-    pe_result result{};
-    const auto status = pe_exporter_send(_httpExporter.get(), &profile, &result);
-    if (status == PE_TRANSPORT) {
-      ++_consecutiveErrors;
-      Log::Warn("HTTP transport error: ", result.system_error);
-      return _consecutiveErrors < 3;
-    }
-    if (status == PE_OK || status == PE_HTTP) {
-      _consecutiveErrors = 0;
-      if (result.http_status == 403 || result.http_status == 404) return false;
-      if (status == PE_OK)
-        Log::Info("Experimental HTTP export succeeded, HTTP: ", result.http_status);
-      else
-        Log::Warn("HTTP error ", result.http_status, " (continuing)");
-      return true;
-    }
-    Log::Error("HTTP request preparation failed: ", result.status);
+      additionalTags.push_back(std::move(tag));
+    dd_win_prof::StandaloneHttpProfile profile{bytes, start, end, rum, &additionalTags};
+    return _httpExporter->Send(profile);
   } catch (const std::exception& e) {
     Log::Error("HTTP export failed: ", e.what());
   }
@@ -340,9 +307,9 @@ bool ProfileExporter::Add(std::shared_ptr<Sample> const& sample) {
                        *labels
                    );
 }
-bool ProfileExporter::DeliverProfilingData(ProfilingData data) {
+bool ProfileExporter::DeliverProfilingData(const ProfilingData& data) {
   try {
-    _profilingDataCallback(std::move(data));
+    _profilingDataCallback(&data, _profilingDataCallbackUserData);
     return true;
   } catch (const std::exception& e) {
     Log::Error("Profiling callback threw: ", e.what());
@@ -353,10 +320,11 @@ bool ProfileExporter::DeliverProfilingData(ProfilingData data) {
 }
 bool ProfileExporter::ReportError(ProfilingErrorCode code, bool last) {
   if (_profilingDataCallback) {
-    ProfilingData data;
+    ProfilingData data{};
+    data.struct_size = sizeof(data);
     data.result = static_cast<uint32_t>(code);
-    data.isLast = last;
-    DeliverProfilingData(std::move(data));
+    data.is_last = last ? 1 : 0;
+    DeliverProfilingData(data);
   }
   return false;
 }
@@ -383,12 +351,14 @@ bool ProfileExporter::Export(bool last) {
         _persistentSymbolCache.size()
     );
     if (_profilingDataCallback) {
-      ProfilingData data;
-      data.pprof = std::move(bytes);
-      data.startUnixTimeMs = startMs;
-      data.endUnixTimeMs = endMs;
-      data.isLast = last;
-      success = DeliverProfilingData(std::move(data));
+      ProfilingData data{};
+      data.struct_size = sizeof(data);
+      data.pprof_bytes = bytes.empty() ? nullptr : bytes.data();
+      data.pprof_size = bytes.size();
+      data.start_unix_time_ms = startMs;
+      data.end_unix_time_ms = endMs;
+      data.is_last = last ? 1 : 0;
+      success = DeliverProfilingData(data);
     } else if (_httpExporter) {
       success = SendHttp(bytes, rum, startMs, endMs, rumSessionIds, rumViewIds);
     }

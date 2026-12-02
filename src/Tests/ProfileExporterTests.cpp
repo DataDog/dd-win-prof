@@ -28,8 +28,7 @@ class ProfileExporterExportTests : public ::testing::Test {
     previousValuesCount = Sample::ValuesCount;
     // Create configuration and disable export for tests
     config = std::make_unique<Configuration>();
-    config->SetExportEnabled(
-        false
+    config->SetExportEnabled(false
     );  // Disable export to prevent hanging on network calls
 
     // Create sample value type definitions
@@ -329,8 +328,10 @@ TEST_F(ProfileExporterExportTests, ExporterWithDebugOutputDir) {
   }
 }
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 TEST_F(ProfileExporterExportTests, StandaloneExportInitializesWithoutConnecting) {
-  // Initialization opens a WinHTTP session, not a network connection.
+  // Initialization creates the libdatadog exporter without opening a network
+  // connection.
   auto agentConfig = std::make_unique<Configuration>();
   agentConfig->ResetToDefaults();
   agentConfig->SetExportEnabled(true);
@@ -347,6 +348,22 @@ TEST_F(ProfileExporterExportTests, StandaloneExportInitializesWithoutConnecting)
   // Explicit cleanup before destruction to avoid potential deadlocks
   exp->Cleanup();
 }
+#else
+TEST_F(ProfileExporterExportTests, StandaloneHttpExporterDisabledInSdkBuild) {
+  auto agentConfig = std::make_unique<Configuration>();
+  agentConfig->ResetToDefaults();
+  agentConfig->SetExportEnabled(true);
+
+  std::vector<SampleValueType> types = {
+      {"cpu-time", "nanoseconds"}, {"cpu-samples", "count"}
+  };
+  Sample::SetValuesCount(types.size());
+
+  auto exp = std::make_unique<ProfileExporter>(agentConfig.get(), types);
+  EXPECT_FALSE(exp->Initialize());
+  EXPECT_FALSE(exp->IsInitialized());
+}
+#endif
 
 TEST(ProfileExporterBuildRumTags, NoApplicationIdNoSessionsNoViewsProducesEmptyList) {
   auto tags = ProfileExporter::BuildRumTags("", {}, {});
@@ -433,24 +450,23 @@ TEST(ProfileExporterBuildRumTags, AllSessionAndViewIdsAreEmittedWithoutACap) {
   }
 }
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 TEST(ProfileExporterEndpointTests, AgentlessCopiesEndpointInputs) {
-  pe_exporter* created = nullptr;
-  pe_result result{};
+  std::unique_ptr<dd_win_prof::StandaloneHttpExporter> created;
   {
-    const std::string site = "example.invalid";
-    const std::string key = "local-test-key";
-    pe_config config{
-        {site.data(), site.size()},
-        {key.data(), key.size()},
-        {"endpoint-test", 13},
-        {"1", 1},
-        10000,
-        1
-    };
-    ASSERT_EQ(pe_exporter_create(&config, &created, &result), PE_OK);
+    dd_win_prof::StandaloneHttpExporterConfig config{};
+    config.endpoint = "example.invalid";
+    config.apiKey = "local-test-key";
+    config.libraryName = "endpoint-test";
+    config.libraryVersion = "1";
+    config.family = "windows";
+    config.timeoutMs = 10000;
+    config.agentless = true;
+    config.stableTags = {{"language", "native"}};
+    created = dd_win_prof::CreateStandaloneHttpExporter(config);
   }
   ASSERT_NE(created, nullptr);
-  pe_exporter_destroy(created);
+  created->Cleanup(false);
 }
 
 namespace {
@@ -715,7 +731,7 @@ TEST_F(ProfileExporterExportTests, HttpFailureStillResetsAndAllowsNextExport) {
     ++*resets;
     return ddc_profile_reset(p);
   };
-  ProfileExporter http(&httpConfig, sampleTypes, nullptr, {}, api);
+  ProfileExporter http(&httpConfig, sampleTypes, nullptr, nullptr, nullptr, api);
   ASSERT_TRUE(http.Initialize());
   for (int i = 0; i < 3; ++i) {
     ASSERT_TRUE(http.Add(CreateTestSample()));
@@ -751,3 +767,4 @@ TEST_F(ProfileExporterExportTests, HttpCustomDefinitionsSurviveReset) {
     );
   }
 }
+#endif  // DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
