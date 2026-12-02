@@ -4,32 +4,106 @@
 
 #pragma once
 
+#include <atomic>
+#include <functional>
+#include <thread>
+
 #include "ProfilingConstants.h"
 #include "StackFrameCollector.h"
 #include "ThreadList.h"
 #include "UiHangProvider.h"
 #include "pch.h"
 
-class UiHangDetector {
+// Runtime services used by UiHangDetector. Tests provide their own implementation to
+// inject failures and to control how hook notifications, probes and teardown
+// interleave.
+class IUiHangDetectorRuntime {
  public:
-  // needed by the global Windows Hook callback
-  static UiHangDetector* _this;
-  // used to protect against deleting the detector while the hook is still in position
-  // to be called
-  static std::mutex _instanceMutex;
+  // receives each message that the hooked thread removes from its queue
+  using MessageCallback = void (*)(const MSG& message);
 
+  // manual-reset event, initially non-signaled; nullptr on failure
+  virtual HANDLE CreateStopEvent() = 0;
+  virtual BOOL SetEvent(HANDLE hEvent) = 0;
+  virtual DWORD WaitForSingleObject(HANDLE hHandle, DWORD milliseconds) = 0;
+  virtual BOOL CloseHandle(HANDLE hHandle) = 0;
+
+  virtual BOOL IsWindow(HWND hWnd) = 0;
+  virtual DWORD GetWindowThreadProcessId(HWND hWnd, DWORD* pProcessId) = 0;
+
+  // One hook at a time, on the given thread; false on failure. onMessage runs on that
+  // thread and can still run shortly after RemoveMessageHook() returns.
+  virtual bool InstallMessageHook(DWORD threadId, MessageCallback onMessage) = 0;
+  // false on failure
+  virtual bool RemoveMessageHook() = 0;
+
+  virtual BOOL PostMessageW(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) = 0;
+
+  // throws like the std::thread constructor when the thread cannot be created
+  virtual std::unique_ptr<std::thread> StartThread(
+      std::function<void()> threadProc
+  ) = 0;
+
+  virtual std::chrono::nanoseconds GetHighPrecisionTimestamp() = 0;
+
+ protected:
+  ~IUiHangDetectorRuntime() = default;
+};
+
+// The detector as seen by ProfilingSession. Tests provide their own implementation.
+class IUiHangDetector {
+ public:
+  virtual ~IUiHangDetector() = default;
+
+  virtual bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noexcept = 0;
+  virtual void Stop() noexcept = 0;
+};
+
+// Detects hangs of a window by posting probe messages from a watchdog thread and
+// observing them from a message hook on the window's thread. Each probe carries the
+// profiling session ID, so a probe left queued by a previous session on the same
+// window is ignored. Within a session, the next probe is posted only once the previous
+// one has been removed from the queue, so no older probe can acknowledge it.
+//
+// _instance is set once activation has fully succeeded, so a hook notification never
+// reaches a partially initialized detector. Stop() stops the watchdog and removes the
+// hook, then clears _instance under _instanceMutex, which waits for a notification
+// being processed. A hang still active then gets no end sample, but the thread's hang
+// marker is cleared. Only one detector is active at a time, and MonitorWindowHangs()
+// and Stop() calls must not overlap, on any detector. Stop() is idempotent and a
+// stopped detector cannot monitor again.
+class UiHangDetector : public IUiHangDetector {
+ public:
   UiHangDetector(
+      uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
-      IRumViewContextProvider* _pRumViewContextProvider
+      IRumViewContextProvider* pRumViewContextProvider
   );
-  ~UiHangDetector();
+  ~UiHangDetector() noexcept override;
 
-  bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList);
-  void Stop();
-  void ProcessHook(int code, WPARAM wParam, LPARAM lParam);
+  bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noexcept override;
+  void Stop() noexcept override;
 
  private:
+  friend class UiHangDetectorLifetimeTests;
+  friend class UiHangDetectorSessionTests;
+
+  UiHangDetector(
+      uint64_t sessionId,
+      UINT hangProbeMessageId,
+      UiHangProvider* pHangProvider,
+      IRumViewContextProvider* pRumViewContextProvider,
+      IUiHangDetectorRuntime& runtime
+  );
+
+  // Passed to the message hook, which can still call it after Stop() removed the
+  // hook: only the active detector, if any, is notified.
+  static void OnMessage(const MSG& message);
+
+  bool Activate(HWND hWnd, ThreadList* pThreadList);
+  void Deactivate() noexcept;
+  void ProcessMessage(const MSG& message);
   void WatchdogLoop();
   bool PostProbeMessage();
   void AddHangSample(
@@ -48,6 +122,15 @@ class UiHangDetector {
  private:
   static const int MaxFrameCount = dd_win_prof::kMaxStackDepth;
 
+  // the fully activated detector receiving hook notifications, if any; atomic because
+  // the watchdog reads it without _instanceMutex
+  static std::atomic<UiHangDetector*> _instance;
+  // held by OnMessage() while it uses _instance, so clearing _instance also waits for a
+  // notification being processed
+  static std::mutex _instanceMutex;
+
+  IUiHangDetectorRuntime& _runtime;
+  const uint64_t _sessionId;
   UINT _hangProbeMessageId;
   HWND _hWnd;
   UiHangProvider* _pHangProvider = nullptr;
@@ -55,9 +138,13 @@ class UiHangDetector {
 
   StackFrameCollector _stackFrameCollector;
   std::shared_ptr<ThreadInfo> _pThreadInfo = nullptr;
-  HHOOK _hGetMessageHook;
+  bool _isHookInstalled;
   HANDLE _stopEvent;
   std::unique_ptr<std::thread> _pWatchdogThread = nullptr;
+
+  // lets the watchdog exit on its next timeout if signaling the stop event fails
+  std::atomic<bool> _stopRequested;
+  bool _isStopped;
 
   // read/write by the watchdog thread and write by the hook
   std::atomic<bool> _isProcessed;

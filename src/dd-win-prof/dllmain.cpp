@@ -6,6 +6,7 @@
 
 #include "Log.h"
 #include "Profiler.h"
+#include "StackFrameCollector.h"
 #include "pch.h"
 
 // The DLL entry point is used to create the Profiler instance and detect threads
@@ -23,12 +24,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // we need to keep track of the main thread here even if the profiler is not
       // started yet
       profiler->AddCurrentThread();
-
-      // Auto-start profiler if DD_PROFILING_AUTO_START is set to true
-      if (profiler->IsAutoStartEnabled()) {
-        Log::Info("Auto-starting profiler (DD_PROFILING_AUTO_START=true)");
-        profiler->StartProfiling();
-      }
     } break;
 
     case DLL_THREAD_ATTACH: {
@@ -74,6 +69,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         profiler->StopProfiling(true);  // shutdownOngoing = true
         delete profiler;
       }
+      StackFrameCollector::UnregisterDllNotification();
     } break;
   }
 

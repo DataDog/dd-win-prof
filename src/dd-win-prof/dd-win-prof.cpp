@@ -57,6 +57,8 @@ DD_WIN_PROF_API const char* GetProfilingErrorMessage(uint32_t result) noexcept {
       return "Profile reset failed";
     case ProfilingErrorCode::SampleLabelsUnavailable:
       return "Sample labels are unavailable";
+    case ProfilingErrorCode::InternalError:
+      return "Internal profiler error";
     default:
       return "Unknown profiling error";
   }
@@ -73,22 +75,7 @@ DD_WIN_PROF_API bool SetupProfiler(const ProfilerConfig* pSettings) {
     return false;
   }
 
-  auto profiler = Profiler::GetInstance();
-  if (profiler == nullptr) {
-    Log::Warn(
-        "Profiler instance is not created: missing Process Attach event in DllMain."
-    );
-    return false;
-  }
-
-  if (profiler->IsStarted()) {
-    Log::Warn("SetupProfiler() must be called before StartProfiler().");
-    return false;
-  }
-
-  return InitializeConfiguration(
-      Profiler::GetConfiguration(), pSettings, profiler->GetDeliveryMode()
-  );
+  return RunLifecycle([&](Profiler& profiler) { return profiler.Setup(pSettings); });
 }
 
 DD_WIN_PROF_API bool StartProfiler() {

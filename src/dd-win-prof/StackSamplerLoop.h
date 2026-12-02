@@ -4,10 +4,14 @@
 
 #pragma once
 
+#include <atomic>
+#include <mutex>
+
 #include "Configuration.h"
 #include "CpuTimeProvider.h"
 #include "ProfilingConstants.h"
 #include "RumContext.h"
+#include "ScopedHandle.h"
 #include "StackFrameCollector.h"
 #include "ThreadList.h"
 #include "WalltimeProvider.h"
@@ -17,7 +21,16 @@ typedef enum { WallTime, CpuTime } PROFILING_TYPE;
 
 const ULONG WAIT_REASON_NONE = 0xFFFF;
 
-class StackSamplerLoop {
+// The sampler loop as seen by ProfilingSession. Tests provide their own implementation.
+class IStackSamplerLoop {
+ public:
+  virtual ~IStackSamplerLoop() = default;
+
+  virtual bool Start() = 0;
+  virtual void Stop() = 0;
+};
+
+class StackSamplerLoop : public IStackSamplerLoop {
  public:
   StackSamplerLoop(
       Configuration* pConfiguration,
@@ -27,12 +40,24 @@ class StackSamplerLoop {
       IRumViewContextProvider* pRumViewContextProvider = nullptr,
       IViewVitalsAccumulator* pViewVitalsAccumulator = nullptr
   );
-  ~StackSamplerLoop();
+  ~StackSamplerLoop() override;
 
-  void Start();
-  void Stop();
+  // One instance runs at most once: each profiling session creates its own loop.
+  // Start() is ignored while running and after Stop(). Stop() may be called any
+  // number of times, before Start(), while running, and from the destructor.
+  //
+  // Start() returns false when the loop cannot run: after Stop(), or without a stop
+  // event. It returns true when the loop runs, including when it was already running,
+  // and when neither CPU nor walltime profiling is enabled, since nothing has to be
+  // sampled. It throws like the std::thread constructor when the thread cannot be
+  // created.
+  bool Start() override;
+  void Stop() override;
 
  private:
+  friend class StackSamplerLoopTests;
+
+  bool IsStopRequested() const;
   void MainLoop();
   void MainLoopIteration();
   void CpuProfilingIteration();
@@ -52,8 +77,16 @@ class StackSamplerLoop {
  private:
   static const int MaxFrameCount = dd_win_prof::kMaxStackDepth;
 
-  volatile bool _shutdownRequested;
+  // serializes Start() and Stop()
+  std::mutex _lifecycleMutex;
   std::unique_ptr<std::thread> _pLoopThread;
+  bool _hasStarted = false;
+
+  // Manual-reset and never reset: once Stop() sets it, every wait returns
+  // immediately, so a stop cannot be missed whatever the loop is doing.
+  ScopedHandle _stopEvent;
+  // lets an ongoing iteration give up without a system call
+  std::atomic<bool> _stopRequested;
 
   // configuration
   std::chrono::nanoseconds _samplingPeriod;

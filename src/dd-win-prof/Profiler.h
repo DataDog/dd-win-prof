@@ -5,18 +5,17 @@
 #pragma once
 
 #include "Configuration.h"
-#include "CpuTimeProvider.h"
-#include "ProfileExporter.h"
+#include "ProfilingSession.h"
 #include "RumContext.h"
-#include "SamplesCollector.h"
-#include "StackSamplerLoop.h"
 #include "ThreadList.h"
-#include "UiHangDetector.h"
-#include "UiHangProvider.h"
 #include "dd-win-prof.h"
 #include "internal/dd-win-rum-private.h"
 #include "pch.h"
 
+// Lives from DLL process attach to unload. Owns the process state: the lifecycle mutex
+// and started flag, the committed configuration and callback registration, ThreadList
+// and its ThreadInfo objects, the RUM state, the UI probe message ID, the session ID
+// generation, and at most one running ProfilingSession, which owns every run component.
 class Profiler : public IRumViewContextProvider,
                  public IRumRecordProvider,
                  public IViewVitalsAccumulator {
@@ -24,6 +23,7 @@ class Profiler : public IRumViewContextProvider,
   Profiler();
   virtual ~Profiler();
 
+  bool Setup(const ProfilerConfig* pSettings);
   bool StartProfiling();
   bool MonitorWindowHangs(HWND hWnd);
   void StopProfiling(bool shutdownOngoing = false);
@@ -31,25 +31,15 @@ class Profiler : public IRumViewContextProvider,
   [[nodiscard]] bool SetProfilingDataCallback(
       ProfilingDataCallback callback, void* userData
   );
-  ProfilingDataCallback GetProfilingDataCallback() const {
-    return _profilingDataCallback;
-  }
-  void* GetProfilingDataCallbackUserData() const {
-    return _profilingDataCallbackUserData;
-  }
-  ProfileDeliveryMode GetDeliveryMode() const {
-    return _profilingDataCallback ? ProfileDeliveryMode::Callback
-                                  : ProfileDeliveryMode::Http;
-  }
+  ProfilingDataCallback GetProfilingDataCallback() const;
+  void* GetProfilingDataCallbackUserData() const;
+  ProfileDeliveryMode GetDeliveryMode() const;
 
   bool AddCurrentThread();
   void RemoveCurrentThread();
 
   bool IsStarted() const { return _isStarted.load(std::memory_order_relaxed); }
   size_t GetThreadCount() const { return _pThreadList ? _pThreadList->Count() : 0; }
-  bool IsAutoStartEnabled() const {
-    return _pConfiguration->IsProfilerAutoStartEnabled();
-  }
 
   // RUM context management (called from the C API, thread-safe)
   bool EnterView(const char* viewName);
@@ -61,6 +51,7 @@ class Profiler : public IRumViewContextProvider,
   bool GetCurrentViewContext(RumViewContext& context) const override;
 
   // IRumRecordProvider implementation
+  std::string GetApplicationId() const override;
   void ConsumeViewRecords(std::vector<RumViewRecord>& records) override;
   void ConsumeSessionRecords(std::vector<RumSessionRecord>& records) override;
   std::string GetCurrentSessionId() const override;
@@ -83,43 +74,18 @@ class Profiler : public IRumViewContextProvider,
 
  private:
   friend class ProfilerShutdownTest;
-
-  // configuration
-  inline static constexpr std::chrono::seconds UploadInterval =
-      std::chrono::seconds(10);
+  friend class ProfilingDataCallbackTests;
 
   static Profiler* _this;
 
   // configuration
   static std::unique_ptr<Configuration> _pConfiguration;
 
-  // protect the lifecycle of the profiler (start/stop/monitor) and the resources below
-  mutable std::mutex _lifecycleMutex;
-  std::atomic<bool> _isStarted;
-
-  std::unique_ptr<ThreadList> _pThreadList;
-  std::unique_ptr<StackSamplerLoop> _pStackSamplerLoop;
-
-  // providers
-  std::unique_ptr<CpuTimeProvider> _pCpuTimeProvider = nullptr;
-  std::unique_ptr<WallTimeProvider> _pCpuWallTimeProvider = nullptr;
-  std::unique_ptr<UiHangProvider> _pUiHangProvider = nullptr;
-
-  // exporter
-  ProfilingDataCallback _profilingDataCallback = nullptr;
-  void* _profilingDataCallbackUserData = nullptr;
-  std::atomic<bool> _callbackRegistrationFrozen{false};
-  std::unique_ptr<ProfileExporter> _pProfileExporter = nullptr;
-
-  // samples collector
-  std::unique_ptr<SamplesCollector> _pSamplesCollector = nullptr;
-
-  // UI Hang detection
-  bool InitializeWindowHangs();
-  UINT _hangProbeMessageId = 0;
-  std::unique_ptr<UiHangDetector> _pUiHangDetector = nullptr;
-
-  // RUM view + session context (dynamic, protected by reader/writer lock)
+  // Process-scoped RUM state. Declared before the session so that it is destroyed
+  // after it: exporters and the sampler read it until they are gone.
+  // _rumContextMutex is a leaf lock: while holding it, code touches only the RUM
+  // state, never a run-owned object or another lock. Exporters take it through
+  // IRumRecordProvider under the collector's export lock.
   mutable std::shared_mutex _rumContextMutex;
   RumViewContext _currentRumView;
 
@@ -140,7 +106,34 @@ class Profiler : public IRumViewContextProvider,
   int64_t _sessionStartMs{0};
   std::vector<RumSessionRecord> _completedSessionRecords;
 
-  // RUM app-level ID (write-once, buffered until exporter exists; protected by
+  // RUM app-level ID (write-once, read by exporters at export time; protected by
   // _rumContextMutex)
   std::string _rumApplicationId;
+
+  // protect the lifecycle of the profiler (setup/registration/start/stop/monitor) and
+  // the resources below
+  mutable std::mutex _lifecycleMutex;
+  std::atomic<bool> _isStarted;
+
+  std::unique_ptr<ThreadList> _pThreadList;
+
+  // Protected by _lifecycleMutex. StartProfiling copies it into the run's session.
+  struct CallbackRegistration {
+    ProfilingDataCallback callback = nullptr;
+    void* userData = nullptr;
+
+    ProfileDeliveryMode DeliveryMode() const {
+      return callback ? ProfileDeliveryMode::Callback : ProfileDeliveryMode::Http;
+    }
+  };
+  CallbackRegistration _callbackRegistration;
+
+  // UI Hang detection
+  bool InitializeWindowHangs();
+  UINT _hangProbeMessageId = 0;
+
+  uint64_t _lastSessionId = 0;
+  // Set only once fully started, reset by StopProfiling. Declared last so that it is
+  // destroyed before the process state it uses.
+  std::unique_ptr<ProfilingSession> _pSession;
 };

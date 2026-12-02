@@ -37,14 +37,13 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 - The singleton is process-scoped; each start/stop pair creates and destroys a separate profiling session
 - Serializes lifecycle operations and resets process-scoped thread sampling state between sessions
 - UI-hang registration is session-scoped and must be repeated after a restart
-- Manages the overall profiler lifecycle and orchestrates all components
-- Creates and configures:
-  - `ThreadList` for tracking active threads
-  - `StackSamplerLoop` for periodic sampling
-  - `CpuTimeProvider` for CPU time samples collection
-  - `SamplesCollector` for collecting samples from all providers
-  - `ProfileExporter` for exporting profiles
+- Owns the process state: committed configuration, callback registration, `ThreadList`, RUM state, UI probe message ID, and at most one running `ProfilingSession`
 - Handles profiler startup/shutdown sequences
+
+**`ProfilingSession.cpp/.h`** - The components of one run, created by Start and destroyed by Stop
+- Owns the configuration and callback snapshots, the providers, `ProfileExporter`, `SamplesCollector`, `StackSamplerLoop`, and the optional `UiHangDetector`
+- Start creates providers, exporter, collector and sampler, then starts the collector workers and the sampler thread; a failure releases them in reverse order without final export
+- Stop order: UI hang detector, sampler, collector with the final export, exporter, providers
 
 ### Thread Management
 
@@ -63,6 +62,7 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 
 **`StackSamplerLoop.cpp/.h`** - Main sampling thread ("DD_StackSampler")
 - Runs at configurable frequency (default: every 10ms)
+- `Stop()` wakes the wait for the next iteration immediately and joins the thread; an instance runs at most once, so each profiling session creates a new loop
 - Implements CPU-based sampling strategy:
   - Only samples threads currently consuming CPU or about to run
   - Limits concurrent sampling to number of logical cores
@@ -122,6 +122,8 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 - Runs two background threads:
   - **"DD_worker"** - Periodically collects samples from providers (60ms interval)
   - **"DD_exporter"** - Periodically exports profiles (60s interval)
+- Runs once per profiling session: both threads start or none does, and the
+  first `Stop()` joins them and does the final export
 - Registers multiple `ISamplesProvider` instances
 - Thread-safe sample collection with export mutex
 - Forwards samples to `ProfileExporter`
@@ -183,15 +185,19 @@ Configuration is managed in `Configuration.cpp`. Values come from two sources, w
 
 1. **Environment variables** (`EnvironmentVariables.h`): sampling period (default 20ms), threads to sample (default 5 for walltime, 64 for CPU), upload period (default 60s), service metadata, API key, agent URL, etc.
 
-2. **`SetupProfiler(const ProfilerConfig*)`** (`dd-win-prof.cpp`): Callers pass a `ProfilerConfig` struct; `InitializeConfiguration()` applies its fields to the shared `Configuration` instance.
+2. **`SetupProfiler(const ProfilerConfig*)`** (`dd-win-prof.cpp`): Callers pass a `ProfilerConfig` struct; `Configuration::Create()` builds and validates a candidate from its fields. Only a valid candidate replaces the shared `Configuration` instance, so a failed call keeps the previous settings.
 
 **Compatibility**: The lifecycle and SDK-private callback APIs use C linkage. `ProfilingData.struct_size` supports append-only extension, and `DD_WIN_PROF_CALL` makes the callback calling convention explicit. Seven zero-filled reserved bytes make the one-byte `is_last` tail occupy a full 64-bit unit; future fields are appended after that array so they increase `struct_size` instead of consuming implicit tail padding.
 
 **SDK callback registration**: `Profiler` stores the function pointer and caller-owned context registered through `SetupProfilingDataCallback()`. `(NULL, NULL)` unregisters; `(NULL, non-NULL)` is rejected without replacing the previous registration. Registration survives configuration resets and stop/start cycles. Each `ProfileExporter` snapshots both pointers for its run. Stop and unregister before destroying the context.
 
-**Callback delivery and errors**: `ProfilingData.pprof_bytes` is immutable, library-owned, and valid only during the synchronous callback. Retaining consumers copy it before returning. `ProfilingData.result` is zero for a profile; errors have null bytes and size zero. `GetProfilingErrorMessage(uint32_t)` returns static explanatory text, including a fallback for unknown codes. Final export errors have `is_last` set, just like final profiles. Errors do not trigger automatic shutdown.
+**Lifecycle serialization**: setup, registration, start, stop and `MonitorWindowHangs()` take the profiler's lifecycle lock, so they wait for one another. Setup and registration fail while the profiler runs. Calls made from the callback itself fail immediately, without taking the lock: Stop holds it while the final export runs the callback on the stopping thread and while it waits for a periodic export on the exporter thread. `ProfileExporter` marks the thread running the callback with a `thread_local` flag, so calls from other threads still wait normally.
 
-**No-env-vars mode** (`ProfilerConfig.noEnvVars == true`): `ResetToDefaults()` is called first, then only explicit struct fields are applied. All environment variables are ignored. For HTTP delivery, `url` and `apiKey` are mandatory; `SetupProfiler` returns `false` if either is missing. Callback delivery does not require them.
+**Callback delivery and errors**: `ProfilingData.pprof_bytes` is immutable, library-owned, and valid only during the synchronous callback. Retaining consumers copy it before returning. `ProfilingData.result` is zero for a profile; errors have null bytes and size zero. `GetProfilingErrorMessage(uint32_t)` returns static explanatory text, including a fallback for unknown codes. Final export errors have `is_last` set, just like final profiles. An unexpected exception during the final export is reported as `ProfilingErrorCode::InternalError` (5), unless the callback was already invoked for that attempt, so consumers always receive exactly one `is_last` callback per session. Errors do not trigger automatic shutdown.
+
+**Exporter lifecycle and final delivery**: `ProfileExporter::Initialize()` commits its state only after every step succeeds. A failure releases everything it created, so the exporter can be retried or destroyed. `ExportFinal()` makes at most one final attempt and returns a `FinalExportStatus`: delivered; a profile-build, callback, network (transport error or non-2xx response) or internal failure; `LocalWriteFailed` when only the debug pprof file could not be written; or `NotExported` when there is no callback and HTTP export is disabled. `ExportFinal()` is the only final export path; `Export()` is periodic only and returns false when the profile could not be built or delivered (any non-2xx response or transport error), then resets the profile so the next export can recover. Calling `ExportFinal()` again returns `AlreadyFinalized` without sending. The attempt consumes the buffered samples and the RUM records it read, whatever its outcome. A failed final profile is dropped, never retried and never reported as delivered, so a transient network error at stop time loses the final profile; this is intended so that it is sent at most once. After the attempt, the exporter rejects `Add` and `Export`, so nothing reaches a later session, which always gets a new exporter. `Cleanup()` and the noexcept destructor only release resources and never export. The exporter is not thread-safe: `SamplesCollector` serializes every call under its export lock. `StopProfiler()` logs a final status other than `Delivered`.
+
+**No-env-vars mode** (`ProfilerConfig.noEnvVars == true`): The candidate starts from defaults, then only explicit struct fields are applied. All environment variables are ignored. For HTTP delivery, `url` and `apiKey` are mandatory; `SetupProfiler` returns `false` if either is missing. Callback delivery does not require them, but if the callback is unregistered after such a setup, `StartProfiler` fails until a setup provides them.
 
 **ProfilerConfig fields**: `serviceName`, `serviceEnvironment`, `serviceVersion`, `url`, `apiKey`, `tags`, `pprofOutputDirectory`, `symbolizeCallstacks`, plus tuning parameters (`cpuWallTimeSamplingPeriodNs`, `walltimeThreadsThreshold`, etc.). The **log directory** is not configurable via ProfilerConfig; it is set at DLL load time from `DD_TRACE_LOG_DIRECTORY` in `Log.h`.
 

@@ -10,8 +10,6 @@
 namespace dd_win_prof {
 namespace {
 
-constexpr unsigned kMaxConsecutiveErrors = 3;
-
 ddog_CharSlice ToCharSlice(std::string_view s) {
   return {s.empty() ? nullptr : s.data(), s.size()};
 }
@@ -48,6 +46,29 @@ bool AppendTags(ddog_Vec_Tag& target, const tags& source) {
   return true;
 }
 
+void LogExportResponse(uint16_t status) {
+  if (status >= 200 && status < 300) {
+    if (status != 200 && status != 202) {
+      Log::Warn("Unexpected success code: ", status);
+    }
+    return;
+  }
+  switch (status) {
+    case 504:
+      Log::Warn("Timeout (504), dropping profile");
+      break;
+    case 403:
+      Log::Error("Forbidden (403), check API key");
+      break;
+    case 404:
+      Log::Error("Not found (404), profiles not accepted");
+      break;
+    default:
+      Log::Warn("HTTP error ", status, ", dropping profile");
+      break;
+  }
+}
+
 class LibDatadogStandaloneHttpExporter final : public StandaloneHttpExporter {
  public:
   LibDatadogStandaloneHttpExporter(
@@ -63,10 +84,10 @@ class LibDatadogStandaloneHttpExporter final : public StandaloneHttpExporter {
     }
   }
 
-  bool Send(const StandaloneHttpProfile& profile) override {
+  StandaloneHttpSendResult Send(const StandaloneHttpProfile& profile) override {
     if (_exporter.inner == nullptr) {
       Log::Error("Standalone HTTP exporter is not initialized");
-      return false;
+      return StandaloneHttpSendResult::PreSendFailed;
     }
 
     ddog_ByteSlice byteSlice{
@@ -83,7 +104,7 @@ class LibDatadogStandaloneHttpExporter final : public StandaloneHttpExporter {
           "Failed to wrap encoded profile bytes for libdatadog export: ",
           ConsumeError(encodedResult.err)
       );
-      return false;
+      return StandaloneHttpSendResult::PreSendFailed;
     }
 
     ddog_prof_EncodedProfile encoded = encodedResult.ok;
@@ -108,7 +129,7 @@ class LibDatadogStandaloneHttpExporter final : public StandaloneHttpExporter {
 
     if (profile.additionalTags != nullptr &&
         !AppendTags(additionalTags, *profile.additionalTags)) {
-      return false;
+      return StandaloneHttpSendResult::PreSendFailed;
     }
 
     ddog_CharSlice internalMetadataSlice{};
@@ -132,45 +153,38 @@ class LibDatadogStandaloneHttpExporter final : public StandaloneHttpExporter {
 
     if (sendResult.tag == DDOG_PROF_RESULT_HTTP_STATUS_ERR_HTTP_STATUS) {
       ++_consecutiveErrors;
-      Log::Warn(
-          "libdatadog HTTP export failed: ",
+      Log::Error(
+          "Send profile failed: ",
           ConsumeError(sendResult.err),
           " (consecutive errors: ",
           _consecutiveErrors,
-          "/",
-          kMaxConsecutiveErrors,
           ", endpoint: ",
           _endpoint,
           ")"
       );
-      return _consecutiveErrors < kMaxConsecutiveErrors;
+      return StandaloneHttpSendResult::TransportError;
     }
 
     _consecutiveErrors = 0;
     const uint16_t status = sendResult.ok.code;
-    if (status >= 200 && status < 300) {
+    const bool accepted = status >= 200 && status < 300;
+    // The send outcome is decided: a logging failure must not turn it into an error.
+    try {
       Log::Info(
-          "libdatadog HTTP export succeeded, HTTP ",
+          "Successfully sent profile, HTTP ",
           status,
           " (size: ",
           profile.bytes.size(),
           " bytes)"
       );
-      return true;
+      LogExportResponse(status);
+    } catch (...) {
     }
-    if (status == 403 || status == 404) {
-      Log::Error("libdatadog HTTP export rejected with status ", status);
-      return false;
-    }
-    if (status == 504) {
-      Log::Warn("libdatadog HTTP export timed out (504), dropping profile");
-      return true;
-    }
-    Log::Warn("libdatadog HTTP export returned status ", status, " (continuing)");
-    return true;
+    return accepted ? StandaloneHttpSendResult::Accepted
+                    : StandaloneHttpSendResult::Rejected;
   }
 
-  void Cleanup(bool skipExporterCleanup) override {
+  void Cleanup(bool skipExporterCleanup) noexcept override {
     if (_exporter.inner != nullptr) {
       if (!skipExporterCleanup) {
         ddog_prof_Exporter_drop(&_exporter);

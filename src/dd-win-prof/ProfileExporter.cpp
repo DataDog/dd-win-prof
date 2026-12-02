@@ -2,25 +2,94 @@
 #include "ProfileExporter.h"
 
 #include <array>
+#include <cassert>
+#include <cstdio>
 #include <fstream>
-#include <iomanip>
 #include <sstream>
 
 #include "Log.h"
 #include "OsSpecificApi.h"
 #include "Uuid.h"
 #include "version.h"
+
 namespace {
 // TODO(PROF-16455): Tune this interval against retained memory and reinterning cost.
 constexpr unsigned StringClearInterval = 10;
+
 int64_t ToUnixTimeMs(std::chrono::system_clock::time_point t) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch())
       .count();
 }
+
 ddc_profile_status String(ddc_profile* p, std::string_view s, ddc_profile_id& id) {
   return ddc_profile_intern_string(p, {s.data(), s.size()}, &id);
 }
+
+// Called from a catch block; logging must not throw out of ExportFinal.
+void LogFinalExportException() noexcept {
+  try {
+    throw;
+  } catch (const std::exception& ex) {
+    try {
+      Log::Error("Exception during final export: ", ex.what());
+    } catch (...) {
+    }
+  } catch (...) {
+    try {
+      Log::Error("Non-standard exception during final export");
+    } catch (...) {
+    }
+  }
+}
+
+// Per thread: only the thread running the callback must not wait for the lifecycle
+// lock; other threads can.
+thread_local bool insideProfilingCallback = false;
+
+class ProfilingCallbackScope {
+ public:
+  ProfilingCallbackScope() {
+    assert(!insideProfilingCallback && "profiling callbacks do not nest");
+    insideProfilingCallback = true;
+  }
+  ~ProfilingCallbackScope() { insideProfilingCallback = false; }
+  ProfilingCallbackScope(const ProfilingCallbackScope&) = delete;
+  ProfilingCallbackScope& operator=(const ProfilingCallbackScope&) = delete;
+};
 }  // namespace
+
+const char* ToString(FinalExportStatus status) noexcept {
+  switch (status) {
+    case FinalExportStatus::Delivered:
+      return "delivered";
+    case FinalExportStatus::NotInitialized:
+      return "exporter not initialized";
+    case FinalExportStatus::AlreadyFinalized:
+      return "final export already attempted";
+    case FinalExportStatus::ProfileBuildFailed:
+      return "profile build failed";
+    case FinalExportStatus::CallbackFailed:
+      return "profiling data callback failed";
+    case FinalExportStatus::NetworkFailed:
+      return "network delivery failed";
+    case FinalExportStatus::LocalWriteFailed:
+      return "local pprof write failed";
+    case FinalExportStatus::NotExported:
+      return "no delivery sink configured";
+    case FinalExportStatus::InternalError:
+      return "internal error";
+  }
+  return "unknown";
+}
+
+bool IsExportSuccessful(FinalExportStatus status) noexcept {
+  return status == FinalExportStatus::Delivered ||
+         status == FinalExportStatus::LocalWriteFailed ||
+         status == FinalExportStatus::NotExported;
+}
+
+bool ProfileExporter::IsInsideProfilingCallback() { return insideProfilingCallback; }
+
 ProfileExporter::ProfileExporter(
     Configuration* config,
     std::span<const SampleValueType> types,
@@ -48,48 +117,110 @@ ProfileExporter::ProfileExporter(
     );
   }
 }
-ProfileExporter::~ProfileExporter() {
-  if (_initialized) {
+
+ProfileExporter::~ProfileExporter() noexcept {
+  // Never exports: only ExportFinal() delivers the final profile. Skip the
+  // libdatadog exporter drop to avoid deadlocks when Cleanup was not called.
+  try {
     Cleanup(true);
+  } catch (...) {
+    ReleaseResources(true);
   }
 }
+
 void ProfileExporter::Cleanup(bool skipExporterCleanup) {
-  _initialized = false;
+  if (!IsInitialized()) {
+    return;
+  }
+
+  Log::Debug("Starting exporter cleanup, skipExporterCleanup=", skipExporterCleanup);
+  if (_state == State::Ready) {
+    if (skipExporterCleanup) {
+      Log::Info(
+          "Final export skipped; ", _samplesSinceExport, " buffered samples dropped"
+      );
+    } else if (_samplesSinceExport > 0) {
+      Log::Warn(
+          "Exporter released without a final export; ",
+          _samplesSinceExport,
+          " buffered samples dropped"
+      );
+    }
+  }
+  if (skipExporterCleanup) {
+    Log::Debug("Skipping exporter cleanup to avoid potential deadlocks");
+  }
+
+  ReleaseResources(skipExporterCleanup);
+  _profilingDataCallback = nullptr;
+  _profilingDataCallbackUserData = nullptr;
+  _state = State::Released;
+  Log::Debug("Exporter cleanup completed");
+}
+
+void ProfileExporter::ReleaseResources(bool skipExporterCleanup) noexcept {
   if (_httpExporter) {
     _httpExporter->Cleanup(skipExporterCleanup);
     _httpExporter.reset();
   }
   _resetsSinceStringClear = 0;
+  _samplesSinceExport = 0;
   _aggregator.reset();
   _symbolication.reset();
   _persistentSymbolCache.clear();
   _currentExportLocationCache.clear();
-  _profilingDataCallback = nullptr;
-  _profilingDataCallbackUserData = nullptr;
+  _processLabel = {};
+  _uiHangTrueLabel = {};
+  _uiHangFalseLabel = {};
+  _threadKey = _nameKey = _viewKey = _endpointKey = 0;
 }
+
 bool ProfileExporter::Initialize() {
-  if (_initialized) return true;
-  try {
-    if (_exportEnabled && !_profilingDataCallback && !InitializeHttpExporter())
+  if (_state != State::Created) {
+    Log::Error(
+        "ProfileExporter::Initialize() called when the exporter is not in the Created "
+        "state"
+    );
+    return false;
+  }
+
+  const auto initialize = [this] {
+    if (_exportEnabled && !_profilingDataCallback && !InitializeHttpExporter()) {
       return false;
+    }
     _symbolication = std::make_unique<Symbolication>();
     if (!_symbolication->Initialize(
             _pConfiguration && _pConfiguration->AreCallstacksSymbolized()
-        ))
+        )) {
       return false;
+    }
     _aggregator = std::make_unique<dd_win_prof::PprofAggregator>(
         _sampleTypeDefinitions, _encodingApi
     );
     _resetsSinceStringClear = 0;
-    if (!_aggregator->IsInitialized() || !InternSampleLabels()) return false;
+    if (!_aggregator->IsInitialized() || !InternSampleLabels()) {
+      return false;
+    }
     _profileStartTime = std::chrono::system_clock::now();
-    _initialized = true;
     return true;
+  };
+
+  bool initialized = false;
+  try {
+    initialized = initialize();
   } catch (const std::exception& e) {
     Log::Error("Profile initialization failed: ", e.what());
+  } catch (...) {
+    Log::Error("Non-standard exception during initialization");
+  }
+  if (!initialized) {
+    ReleaseResources(false);
     return false;
   }
+  _state = State::Ready;
+  return true;
 }
+
 bool ProfileExporter::InitializeHttpExporter() {
   if (!_pConfiguration || !_pConfiguration->ValidateTransportConfig()) return false;
   const auto& c = *_pConfiguration;
@@ -157,6 +288,7 @@ bool ProfileExporter::InitializeHttpExporter() {
   _httpExporter = dd_win_prof::CreateStandaloneHttpExporter(exporterConfig);
   return static_cast<bool>(_httpExporter);
 }
+
 tags ProfileExporter::BuildRumTags(
     const std::string& applicationId,
     const std::vector<std::string>& sessionIds,
@@ -172,27 +304,29 @@ tags ProfileExporter::BuildRumTags(
   }
   return result;
 }
-bool ProfileExporter::SendHttp(
+
+dd_win_prof::StandaloneHttpSendResult ProfileExporter::SendHttp(
     const std::vector<uint8_t>& bytes,
-    const std::string& rum,
+    const RumExportData& rum,
     int64_t start,
-    int64_t end,
-    const std::vector<std::string>& rumSessionIds,
-    const std::vector<std::string>& rumViewIds
+    int64_t end
 ) {
   try {
     tags additionalTags;
     additionalTags.emplace_back("profile_seq", std::to_string(_currentExportId));
     additionalTags.emplace_back("pid", std::to_string(::GetCurrentProcessId()));
-    for (auto& tag : BuildRumTags(_rumApplicationId, rumSessionIds, rumViewIds))
+    for (auto& tag : BuildRumTags(rum.applicationId, rum.sessionIds, rum.viewIds))
       additionalTags.push_back(std::move(tag));
-    dd_win_prof::StandaloneHttpProfile profile{bytes, start, end, rum, &additionalTags};
+    dd_win_prof::StandaloneHttpProfile profile{
+        bytes, start, end, rum.recordsJson, &additionalTags
+    };
     return _httpExporter->Send(profile);
   } catch (const std::exception& e) {
     Log::Error("HTTP export failed: ", e.what());
   }
-  return false;
+  return dd_win_prof::StandaloneHttpSendResult::PreSendFailed;
 }
+
 bool ProfileExporter::InternSampleLabels() {
   auto* p = _aggregator->GetProfile();
   ddc_profile_id key = 0, value = 0;
@@ -214,6 +348,7 @@ bool ProfileExporter::InternSampleLabels() {
          String(p, "rum.view_id", _viewKey) == DDC_PROFILE_OK &&
          String(p, "trace endpoint", _endpointKey) == DDC_PROFILE_OK;
 }
+
 std::optional<ddc_profile_id> ProfileExporter::InternLocation(uint64_t address) {
   auto found = _currentExportLocationCache.find(address);
   if (found != _currentExportLocationCache.end()) return found->second;
@@ -249,6 +384,7 @@ std::optional<ddc_profile_id> ProfileExporter::InternLocation(uint64_t address) 
   _currentExportLocationCache.emplace(address, id);
   return id;
 }
+
 std::optional<ddc_profile_id> ProfileExporter::CreateLabelSet(
     const std::shared_ptr<ThreadInfo>& thread,
     const RumViewContext& view,
@@ -257,7 +393,6 @@ std::optional<ddc_profile_id> ProfileExporter::CreateLabelSet(
   auto* p = _aggregator->GetProfile();
   std::array<ddc_profile_label, 6> labels{};
   size_t count = 0;
-  // Process label is recreated from stable interned strings, not concatenated blobs.
   auto str = [&](ddc_profile_id key, const std::string& value) {
     ddc_profile_id id = 0;
     if (String(p, value, id) != DDC_PROFILE_OK) return false;
@@ -287,8 +422,9 @@ std::optional<ddc_profile_id> ProfileExporter::CreateLabelSet(
     return std::nullopt;
   return id;
 }
+
 bool ProfileExporter::Add(std::shared_ptr<Sample> const& sample) {
-  if (!_initialized || !sample) return false;
+  if (_state != State::Ready || !sample) return false;
   _locationScratch.clear();
   for (auto address : sample->GetFrames()) {
     auto id = InternLocation(address);
@@ -300,14 +436,18 @@ bool ProfileExporter::Add(std::shared_ptr<Sample> const& sample) {
       sample->GetRumViewContext(),
       sample->GetUiHangSampleKind()
   );
-  return labels && _aggregator->AddSample(
-                       _locationScratch,
-                       sample->GetValues(),
-                       sample->GetTimestamp().count(),
-                       *labels
-                   );
+  if (!labels ||
+      !_aggregator->AddSample(
+          _locationScratch, sample->GetValues(), sample->GetTimestamp().count(), *labels
+      )) {
+    return false;
+  }
+  ++_samplesSinceExport;
+  return true;
 }
+
 bool ProfileExporter::DeliverProfilingData(const ProfilingData& data) {
+  ProfilingCallbackScope callbackScope;
   try {
     _profilingDataCallback(&data, _profilingDataCallbackUserData);
     return true;
@@ -318,6 +458,7 @@ bool ProfileExporter::DeliverProfilingData(const ProfilingData& data) {
   }
   return false;
 }
+
 bool ProfileExporter::ReportError(ProfilingErrorCode code, bool last) {
   if (_profilingDataCallback) {
     ProfilingData data{};
@@ -328,44 +469,149 @@ bool ProfileExporter::ReportError(ProfilingErrorCode code, bool last) {
   }
   return false;
 }
-bool ProfileExporter::Export(bool last) {
-  if (!_initialized) return false;
-  auto end = std::chrono::system_clock::now();
-  int64_t startMs = ToUnixTimeMs(_profileStartTime), endMs = ToUnixTimeMs(end);
-  std::vector<uint8_t> bytes;
-  std::vector<std::string> rumSessionIds, rumViewIds;
-  auto rum = CollectRumRecordsJson(
-      static_cast<bool>(_profilingDataCallback), rumSessionIds, rumViewIds
-  );
-  bool success = _aggregator->Serialize(startMs, endMs, bytes);
-  if (!success)
-    ReportError(ProfilingErrorCode::SerializationFailed, last);
-  else {
-    WriteDebugFiles(bytes, rum, endMs);
-    Log::Info(
-        "C profile #",
-        _currentExportId,
-        last ? " final, compressed bytes: " : ", compressed bytes: ",
-        bytes.size(),
-        ", symbol cache entries: ",
-        _persistentSymbolCache.size()
+
+bool ProfileExporter::Export() {
+  if (_state != State::Ready) {
+    Log::Error("ProfileExporter::Export() called but exporter is not ready");
+    return false;
+  }
+
+  const auto end = std::chrono::system_clock::now();
+  const auto status =
+      ExportCurrentProfile(false, ToUnixTimeMs(_profileStartTime), ToUnixTimeMs(end));
+  // Reset even after failed delivery so the next export can recover.
+  const bool prepared = FinishExport(end, false);
+  return IsExportSuccessful(status) && prepared;
+}
+
+FinalExportStatus ProfileExporter::ExportFinal() noexcept {
+  if (_state == State::Finalized) {
+    return FinalExportStatus::AlreadyFinalized;
+  }
+  if (_state != State::Ready) {
+    return FinalExportStatus::NotInitialized;
+  }
+
+  // Seal before attempting so that no failure, including an exception, can lead to
+  // a second final delivery.
+  _state = State::Finalized;
+  auto status = FinalExportStatus::InternalError;
+  FinalProgress progress;
+  try {
+    const auto end = std::chrono::system_clock::now();
+    status = ExportCurrentProfile(
+        true, ToUnixTimeMs(_profileStartTime), ToUnixTimeMs(end), &progress
     );
-    if (_profilingDataCallback) {
-      ProfilingData data{};
-      data.struct_size = sizeof(data);
-      data.pprof_bytes = bytes.empty() ? nullptr : bytes.data();
-      data.pprof_size = bytes.size();
-      data.start_unix_time_ms = startMs;
-      data.end_unix_time_ms = endMs;
-      data.is_last = last ? 1 : 0;
-      success = DeliverProfilingData(data);
-    } else if (_httpExporter) {
-      success = SendHttp(bytes, rum, startMs, endMs, rumSessionIds, rumViewIds);
+  } catch (...) {
+    LogFinalExportException();
+    if (progress.delivered) {
+      status = FinalExportStatus::Delivered;
+    } else if (_profilingDataCallback && !progress.callbackNotified) {
+      try {
+        ReportError(ProfilingErrorCode::InternalError, true);
+      } catch (...) {
+      }
     }
   }
-  // Recovery remains explicit even after encoding, sink or callback failures.
+  // The profile is not reset: nothing can be added or exported after this point,
+  // and its storage is released by Cleanup or destruction.
+  ++_currentExportId;
+  _samplesSinceExport = 0;
+  return status;
+}
+
+FinalExportStatus ProfileExporter::ExportCurrentProfile(
+    bool lastCall, int64_t startMs, int64_t endMs, FinalProgress* progress
+) {
+  const auto markCallbackNotified = [&] {
+    if (progress != nullptr && _profilingDataCallback) {
+      progress->callbackNotified = true;
+    }
+  };
+  const auto reportError = [&](ProfilingErrorCode code) {
+    markCallbackNotified();
+    ReportError(code, lastCall);
+  };
+  const auto markDelivered = [&] {
+    if (progress != nullptr) {
+      progress->delivered = true;
+    }
+  };
+
+  RumExportData rum;
+  const auto takeRumRecords = [&] {
+    if (_profilingDataCallback) {
+      DiscardRumRecords();
+    } else {
+      rum = CollectRumRecords();
+    }
+  };
+  // The final attempt owns the RUM records completed so far even if the profile
+  // cannot be built; otherwise they would be sent by the next session.
+  if (lastCall || _profilingDataCallback) {
+    takeRumRecords();
+  }
+
+  std::vector<uint8_t> bytes;
+  if (!_aggregator->Serialize(startMs, endMs, bytes)) {
+    reportError(ProfilingErrorCode::SerializationFailed);
+    return FinalExportStatus::ProfileBuildFailed;
+  }
+  if (!lastCall && !_profilingDataCallback) {
+    takeRumRecords();
+  }
+
+  const bool localWritten = WriteDebugFiles(bytes, rum.recordsJson, endMs);
+  Log::Info(
+      "C profile #",
+      _currentExportId,
+      lastCall ? " final, compressed bytes: " : ", compressed bytes: ",
+      bytes.size(),
+      ", symbol cache entries: ",
+      _persistentSymbolCache.size()
+  );
+
+  if (_profilingDataCallback) {
+    markCallbackNotified();
+    ProfilingData data{};
+    data.struct_size = sizeof(data);
+    data.pprof_bytes = bytes.empty() ? nullptr : bytes.data();
+    data.pprof_size = bytes.size();
+    data.start_unix_time_ms = startMs;
+    data.end_unix_time_ms = endMs;
+    data.is_last = lastCall ? 1 : 0;
+    if (!DeliverProfilingData(data)) {
+      return FinalExportStatus::CallbackFailed;
+    }
+    markDelivered();
+  } else if (_httpExporter) {
+    switch (SendHttp(bytes, rum, startMs, endMs)) {
+      case dd_win_prof::StandaloneHttpSendResult::Accepted:
+        markDelivered();
+        break;
+      case dd_win_prof::StandaloneHttpSendResult::PreSendFailed:
+        Log::Error("Failed to export profile to backend");
+        return FinalExportStatus::ProfileBuildFailed;
+      case dd_win_prof::StandaloneHttpSendResult::Rejected:
+      case dd_win_prof::StandaloneHttpSendResult::TransportError:
+        Log::Error("Failed to export profile to backend");
+        return FinalExportStatus::NetworkFailed;
+    }
+  } else {
+    return localWritten ? FinalExportStatus::NotExported
+                        : FinalExportStatus::LocalWriteFailed;
+  }
+
+  return localWritten ? FinalExportStatus::Delivered
+                      : FinalExportStatus::LocalWriteFailed;
+}
+
+bool ProfileExporter::FinishExport(
+    std::chrono::system_clock::time_point end, bool lastCall
+) {
+  bool success = true;
   if (!_aggregator->Reset()) {
-    success = ReportError(ProfilingErrorCode::ProfileResetFailed, last);
+    success = ReportError(ProfilingErrorCode::ProfileResetFailed, lastCall);
   } else {
     if (_resetsSinceStringClear < StringClearInterval) ++_resetsSinceStringClear;
     if (_resetsSinceStringClear == StringClearInterval) {
@@ -373,7 +619,7 @@ bool ProfileExporter::Export(bool last) {
         _resetsSinceStringClear = 0;
       } else {
         Log::Error("C profile string clearing failed");
-        success = ReportError(ProfilingErrorCode::ProfileResetFailed, last);
+        success = ReportError(ProfilingErrorCode::ProfileResetFailed, lastCall);
       }
     }
   }
@@ -383,8 +629,9 @@ bool ProfileExporter::Export(bool last) {
     _currentExportLocationCache.clear();
   }
   if (!InternSampleLabels())
-    success = ReportError(ProfilingErrorCode::SampleLabelsUnavailable, last);
+    success = ReportError(ProfilingErrorCode::SampleLabelsUnavailable, lastCall);
   _profileStartTime = end;
+  _samplesSinceExport = 0;
   ++_currentExportId;
   // Reclaim exceptional symbol/address churn instead of retaining an unbounded
   // persistent metadata high-water mark. Active small workloads stay cached.
@@ -396,42 +643,61 @@ bool ProfileExporter::Export(bool last) {
     std::vector<ddc_profile_id>().swap(_locationScratch);
   return success;
 }
-std::string ProfileExporter::CollectRumRecordsJson(
-    bool discard,
-    std::vector<std::string>& sessionIds,
-    std::vector<std::string>& viewIds
-) {
-  if (!_pRumRecordProvider) return {};
+
+ProfileExporter::RumExportData ProfileExporter::CollectRumRecords() {
+  RumExportData rum;
+  if (!_pRumRecordProvider) return rum;
   _pRumRecordProvider->ConsumeViewRecords(_viewRecordsBuffer);
   _pRumRecordProvider->ConsumeSessionRecords(_sessionRecordsBuffer);
-  auto result =
-      discard ? std::string{}
-              : SerializeRumRecordsToJson(_viewRecordsBuffer, _sessionRecordsBuffer);
-  if (!discard) {
-    sessionIds.reserve(_sessionRecordsBuffer.size());
-    for (const auto& record : _sessionRecordsBuffer)
-      sessionIds.push_back(record.session_id);
-    viewIds.reserve(_viewRecordsBuffer.size());
-    for (const auto& record : _viewRecordsBuffer) viewIds.push_back(record.view_id);
+  // A record exists only once the write-once ID is set: read it after draining.
+  rum.applicationId = _pRumRecordProvider->GetApplicationId();
+  if (_viewRecordsBuffer.empty() && _sessionRecordsBuffer.empty()) {
+    return rum;
   }
+  rum.recordsJson =
+      SerializeRumRecordsToJson(_viewRecordsBuffer, _sessionRecordsBuffer);
+  rum.sessionIds.reserve(_sessionRecordsBuffer.size());
+  for (const auto& record : _sessionRecordsBuffer)
+    rum.sessionIds.push_back(record.session_id);
+  rum.viewIds.reserve(_viewRecordsBuffer.size());
+  for (const auto& record : _viewRecordsBuffer) rum.viewIds.push_back(record.view_id);
   _viewRecordsBuffer.clear();
   _sessionRecordsBuffer.clear();
-  return result;
+  return rum;
 }
-void ProfileExporter::WriteDebugFiles(
+
+void ProfileExporter::DiscardRumRecords() {
+  if (!_pRumRecordProvider) return;
+  _pRumRecordProvider->ConsumeViewRecords(_viewRecordsBuffer);
+  _pRumRecordProvider->ConsumeSessionRecords(_sessionRecordsBuffer);
+  _viewRecordsBuffer.clear();
+  _sessionRecordsBuffer.clear();
+}
+
+bool ProfileExporter::WriteDebugFiles(
     const std::vector<uint8_t>& bytes, const std::string& rum, int64_t endMs
 ) {
-  if (!_debugPprofFileWritingEnabled || _debugPprofPrefix.empty()) return;
+  if (!_debugPprofFileWritingEnabled || _debugPprofPrefix.empty()) return true;
+  bool success = true;
   const auto stem = _debugPprofPrefix + std::to_string(endMs) + "_" +
                     std::to_string(_currentExportId);
   std::ofstream profile(stem + ".zstd.pprof", std::ios::binary);
   profile.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-  if (!profile) Log::Warn("Failed to write debug profile");
+  if (!profile) {
+    Log::Warn("Failed to write debug profile");
+    success = false;
+  }
   if (!rum.empty()) {
     std::ofstream metadata(stem + ".rum-views.json", std::ios::binary);
     metadata << rum;
+    if (!metadata) {
+      Log::Warn("Failed to write RUM records file");
+      success = false;
+    }
   }
+  return success;
 }
+
 void ProfileExporter::EscapeJsonString(std::ostream& out, const std::string& s) {
   for (char c : s) {
     switch (c) {

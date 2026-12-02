@@ -56,7 +56,3 @@ endif()
 if(DD_WIN_PROF_BUILD_TESTS)
     add_subdirectory(Tests)
 endif()
-
-if(DD_WIN_PROF_BUILD_INJECTOR)
-    add_subdirectory(ProfilerInjector)
-endif()

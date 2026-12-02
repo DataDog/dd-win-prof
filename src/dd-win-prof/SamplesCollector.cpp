@@ -4,76 +4,152 @@
 
 #include "SamplesCollector.h"
 
-#include <atomic>
+#include <exception>
+#include <utility>
 
 #include "Configuration.h"
 #include "Log.h"
 #include "OpSysTools.h"
 #include "pch.h"
 
-// Global flag to track shutdown signal for this collector
-static std::atomic<bool> g_shutdownReceived{false};
-
 SamplesCollector::SamplesCollector(
-    Configuration* pConfiguration, ProfileExporter* exporter
+    Configuration* pConfiguration,
+    IProfileExporter* exporter,
+    ThreadFactory threadFactory
 )
-    : _uploadInterval(pConfiguration->GetUploadInterval()), _exporter(exporter) {}
+    : _uploadInterval(pConfiguration->GetUploadInterval()),
+      _threadFactory(std::move(threadFactory)),
+      _exporter(exporter) {
+  if (_threadFactory == nullptr) {
+    _threadFactory = [](std::function<void()> routine) {
+      return std::thread(std::move(routine));
+    };
+  }
+}
+
+// no final export: Stop() is responsible for it
+SamplesCollector::~SamplesCollector() { Abort(); }
 
 void SamplesCollector::Register(ISamplesProvider* samplesProvider) {
   _samplesProviders.push_front(std::make_pair(samplesProvider, 0));
 }
 
-void SamplesCollector::Start() {
-  _workerThread = std::thread([this] {
-    OpSysTools::SetNativeThreadName(WorkerThreadName);
-    SamplesWork();
-  });
-  _exporterThread = std::thread([this] {
-    OpSysTools::SetNativeThreadName(ExporterThreadName);
-    ExportWork();
-  });
+bool SamplesCollector::Start() {
+  std::lock_guard lock(_lifecycleMutex);
+
+  if (_hasStarted || IsStopRequested()) {
+    Log::Warn("SamplesCollector cannot be restarted: create a new instance.");
+    return false;
+  }
+  _hasStarted = true;
+
+  // workers block in their first wait until both are created
+  std::unique_lock startupLock(_stopMutex);
+  auto rollback = [&] {
+    // roll back without collecting or exporting
+    _isStopRequested = true;
+    startupLock.unlock();
+    StopWorkers();
+  };
+  try {
+    _workerThread = _threadFactory([this] {
+      OpSysTools::SetNativeThreadName(WorkerThreadName);
+      while (!WaitForStop(CollectingPeriod)) {
+        CollectSamples(_samplesProviders);
+      }
+    });
+    _exporterThread = _threadFactory([this, uploadInterval = _uploadInterval] {
+      OpSysTools::SetNativeThreadName(ExporterThreadName);
+      // no periodic export once shutdown is signaled
+      while (!WaitForStop(uploadInterval) && !IsShutdownReceived()) {
+        Export();
+      }
+    });
+  } catch (const std::exception& error) {
+    rollback();
+    Log::Error("Failed to create a SamplesCollector thread: ", error.what());
+    return false;
+  } catch (...) {
+    rollback();
+    Log::Error("Failed to create a SamplesCollector thread: non-standard exception.");
+    return false;
+  }
+  _isRunning = true;
+  return true;
 }
 
-void SamplesCollector::Stop(bool shutdownOngoing) {
-  _workerThreadPromise.set_value();
-  _workerThread.join();
+void SamplesCollector::Abort() {
+  std::lock_guard lock(_lifecycleMutex);
+  _isRunning = false;
+  StopWorkers();
+}
 
-  _exporterThreadPromise.set_value();
-  _exporterThread.join();
+std::optional<FinalExportStatus> SamplesCollector::Stop(bool shutdownOngoing) {
+  std::lock_guard lock(_lifecycleMutex);
 
   if (shutdownOngoing) {
+    SignalShutdown();
+  }
+
+  StopWorkers();
+
+  if (!std::exchange(_isRunning, false)) {
+    return std::nullopt;
+  }
+
+  if (IsShutdownReceived()) {
     Log::Info("SamplesCollector::Stop() - Skipping final export due to shutdown");
     // Still collect samples for potential debug output, but don't export via HTTP
     CollectSamples(_samplesProviders);
     // exporting at this point will PANIC.
     // libdatadog asks for a thread to be created, and the OS says NO.
-  } else {
-    // Normal shutdown - collect samples and export
-    CollectSamples(_samplesProviders);
-    Export(true);
+    return std::nullopt;
+  }
+  // Normal stop - collect samples and export
+  CollectSamples(_samplesProviders);
+  return ExportFinal();
+}
+
+void SamplesCollector::StopWorkers() {
+  {
+    std::lock_guard lock(_stopMutex);
+    _isStopRequested = true;
+  }
+  _stopCondition.notify_all();
+
+  // producer first, then consumer
+  JoinWorker(_workerThread);
+  JoinWorker(_exporterThread);
+}
+
+void SamplesCollector::JoinWorker(std::thread& thread) {
+  if (!thread.joinable()) {
+    return;
+  }
+
+  if (thread.get_id() == std::this_thread::get_id()) {
+    Log::Error("A SamplesCollector thread cannot stop its own collector.");
+    std::terminate();
+  }
+  try {
+    thread.join();
+  } catch (const std::exception& e) {
+    Log::Error("Failed to join a SamplesCollector thread: ", e.what());
+    std::terminate();
   }
 }
 
-void SamplesCollector::SamplesWork() {
-  const auto future = _workerThreadPromise.get_future();
-
-  while (future.wait_for(CollectingPeriod) == std::future_status::timeout) {
-    CollectSamples(_samplesProviders);
-  }
+bool SamplesCollector::WaitForStop(std::chrono::nanoseconds timeout) {
+  std::unique_lock lock(_stopMutex);
+  return _stopCondition.wait_for(lock, timeout, [this] { return _isStopRequested; });
 }
 
-void SamplesCollector::ExportWork() {
-  const auto future = _exporterThreadPromise.get_future();
-
-  // Althouth export is not called explicitly on shutdown,
-  // we check it in case the periodic thread calls us at the same time as the shutdown.
-  while (!IsShutdownReceived() &&
-         future.wait_for(_uploadInterval) == std::future_status::timeout) {
-    Export();
-  }
+bool SamplesCollector::IsStopRequested() {
+  std::lock_guard lock(_stopMutex);
+  return _isStopRequested;
 }
 
-void SamplesCollector::Export(bool lastCall) {
+void SamplesCollector::Export() {
   bool success = false;
 
   try {
@@ -86,14 +162,19 @@ void SamplesCollector::Export(bool lastCall) {
       samplesProvider.second = 0;
     }
 
-    success = _exporter->Export(lastCall);
+    success = _exporter->Export();
   } catch (std::exception const& ex) {
     Log::Error("An exception occurred during export: ", ex.what());
   }
 }
 
-bool SamplesCollector::IsShutdownReceived() {
-  return g_shutdownReceived.load(std::memory_order_acquire);
+FinalExportStatus SamplesCollector::ExportFinal() {
+  std::lock_guard lock(_exportLock);
+  return _exporter->ExportFinal();
+}
+
+bool SamplesCollector::IsShutdownReceived() const {
+  return _shutdownReceived.load(std::memory_order_acquire);
 }
 
 void SamplesCollector::CollectSamples(
@@ -119,5 +200,5 @@ void SamplesCollector::CollectSamples(
 }
 
 void SamplesCollector::SignalShutdown() {
-  g_shutdownReceived.store(true, std::memory_order_release);
+  _shutdownReceived.store(true, std::memory_order_release);
 }

@@ -6,16 +6,25 @@
 #include <gtest/gtest.h>
 #include <winsock2.h>
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
+#include <set>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "../dd-win-prof/Configuration.h"
+#include "../dd-win-prof/ISamplesProvider.h"
+#include "../dd-win-prof/LibDatadogHelper.h"
 #include "../dd-win-prof/ProfileExporter.h"
+#include "../dd-win-prof/Profiler.h"
 #include "../dd-win-prof/Sample.h"
 #include "../dd-win-prof/SampleValueType.h"
+#include "../dd-win-prof/SamplesCollector.h"
 #include "../dd-win-prof/TagsHelper.h"
 #include "../dd-win-prof/ThreadInfo.h"
 #include "LocalHttpServer.h"
@@ -490,6 +499,7 @@ std::string Tag(const std::string& body, const std::string& name) {
 
 class ExportRumRecords : public IRumRecordProvider {
  public:
+  std::string GetApplicationId() const override { return "test-application"; }
   void ConsumeViewRecords(std::vector<RumViewRecord>& records) override {
     records = {{1700000000000, 1000, "test-view", "Test view", {1000000, 3000000}}};
   }
@@ -507,7 +517,6 @@ TEST_F(
   auto httpConfig = HttpConfiguration(server);
   ExportRumRecords records;
   ProfileExporter exp(&httpConfig, sampleTypes, &records);
-  exp.SetRumApplicationId("test-application");
   ASSERT_TRUE(exp.Initialize());
   std::thread periodic([&] {
     ASSERT_TRUE(exp.Add(CreateTestSample()));
@@ -515,7 +524,7 @@ TEST_F(
   });
   periodic.join();
   ASSERT_TRUE(exp.Add(CreateTestSample()));
-  EXPECT_TRUE(exp.Export(true));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::Delivered);
   exp.Cleanup();
 
   EXPECT_TRUE(server.Error().empty()) << server.Error();
@@ -560,6 +569,7 @@ TEST_F(ProfileExporterExportTests, HttpEmitsAllRumTagsWithoutACapOrStaleIds) {
     std::vector<RumViewRecord> views;
     std::vector<RumSessionRecord> sessions;
 
+    std::string GetApplicationId() const override { return "test-application"; }
     void ConsumeViewRecords(std::vector<RumViewRecord>& records) override {
       views.swap(records);
     }
@@ -579,12 +589,11 @@ TEST_F(ProfileExporterExportTests, HttpEmitsAllRumTagsWithoutACapOrStaleIds) {
   LocalHttpServer server;
   auto httpConfig = HttpConfiguration(server);
   ProfileExporter exp(&httpConfig, sampleTypes, &records);
-  exp.SetRumApplicationId("test-application");
   ASSERT_TRUE(exp.Initialize());
   ASSERT_TRUE(exp.Add(CreateTestSample()));
   EXPECT_TRUE(exp.Export());
   ASSERT_TRUE(exp.Add(CreateTestSample()));
-  EXPECT_TRUE(exp.Export(true));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::Delivered);
   exp.Cleanup();
 
   EXPECT_TRUE(server.Error().empty()) << server.Error();
@@ -615,6 +624,39 @@ TEST_F(ProfileExporterExportTests, HttpEmitsAllRumTagsWithoutACapOrStaleIds) {
   EXPECT_TRUE(Tag(requests[1].body, "rum.view_id").empty());
 }
 
+TEST_F(ProfileExporterExportTests, HttpReadsApplicationIdSetWhileRecordsAreConsumed) {
+  // The first SetRumSession and its records land between the exporter's reads.
+  class LateApplicationId : public IRumRecordProvider {
+   public:
+    std::string applicationId;
+
+    std::string GetApplicationId() const override { return applicationId; }
+    void ConsumeViewRecords(std::vector<RumViewRecord>& records) override {
+      applicationId = "late-application";
+      records = {{0, 1, "late-view", "", {}}};
+    }
+    void ConsumeSessionRecords(std::vector<RumSessionRecord>& records) override {
+      records = {{0, 1, "late-session"}};
+    }
+    std::string GetCurrentSessionId() const override { return {}; }
+  } records;
+
+  LocalHttpServer server;
+  auto httpConfig = HttpConfiguration(server);
+  ProfileExporter exp(&httpConfig, sampleTypes, &records);
+  ASSERT_TRUE(exp.Initialize());
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::Delivered);
+  exp.Cleanup();
+
+  EXPECT_TRUE(server.Error().empty()) << server.Error();
+  const auto requests = server.Requests();
+  ASSERT_EQ(requests.size(), 1u);
+  EXPECT_EQ(Tag(requests[0].body, "rum.application_id"), "late-application");
+  EXPECT_EQ(Tag(requests[0].body, "rum.session_id"), "late-session");
+  EXPECT_EQ(Tag(requests[0].body, "rum.view_id"), "late-view");
+}
+
 TEST_F(ProfileExporterExportTests, HttpResponsePolicyAcrossFinalThreadTransition) {
   for (const auto status : {200, 202, 204, 403, 404, 500, 504}) {
     SCOPED_TRACE(status);
@@ -622,14 +664,17 @@ TEST_F(ProfileExporterExportTests, HttpResponsePolicyAcrossFinalThreadTransition
     auto httpConfig = HttpConfiguration(server);
     ProfileExporter exp(&httpConfig, sampleTypes);
     ASSERT_TRUE(exp.Initialize());
-    const bool expected = status != 403 && status != 404;
+    // Periodic and final exports only report delivery for a 2xx response.
     std::thread periodic([&] {
       EXPECT_TRUE(exp.Add(CreateTestSample()));
-      EXPECT_EQ(exp.Export(), expected);
+      EXPECT_EQ(exp.Export(), status < 300);
     });
     periodic.join();
     ASSERT_TRUE(exp.Add(CreateTestSample()));
-    EXPECT_EQ(exp.Export(true), expected);
+    EXPECT_EQ(
+        exp.ExportFinal(),
+        status < 300 ? FinalExportStatus::Delivered : FinalExportStatus::NetworkFailed
+    );
     exp.Cleanup();
     EXPECT_TRUE(server.Error().empty()) << server.Error();
     const auto requests = server.Requests();
@@ -638,33 +683,30 @@ TEST_F(ProfileExporterExportTests, HttpResponsePolicyAcrossFinalThreadTransition
   }
 }
 
-TEST_F(
-    ProfileExporterExportTests,
-    HttpTransportErrorCountSurvivesThreadChangeAndResetsOnResponse
-) {
-  // Any HTTP response, including 500, clears the consecutive transport error count.
-  LocalHttpServer server({0, 0, 0, 500, 0, 0, 0});
+TEST_F(ProfileExporterExportTests, HttpPeriodicFailuresRecoverAcrossThreadChange) {
+  // A failed periodic export still resets the profile, so the next one sends the
+  // next sequence number.
+  LocalHttpServer server({0, 500, 0, 202, 0});
   auto httpConfig = HttpConfiguration(server);
   ProfileExporter exp(&httpConfig, sampleTypes);
   ASSERT_TRUE(exp.Initialize());
-  auto send = [&](bool last, bool expected) {
+  auto send = [&](bool expected) {
     ASSERT_TRUE(exp.Add(CreateTestSample()));
-    EXPECT_EQ(exp.Export(last), expected);
+    EXPECT_EQ(exp.Export(), expected);
   };
   std::thread periodic([&] {
-    send(false, true);
-    send(false, true);
+    send(false);
+    send(false);
   });
   periodic.join();
-  send(true, false);
-  send(false, true);
-  send(false, true);
-  send(false, true);
-  send(true, false);
+  send(false);
+  send(true);
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::NetworkFailed);
   exp.Cleanup();
   EXPECT_TRUE(server.Error().empty()) << server.Error();
   const auto requests = server.Requests();
-  ASSERT_EQ(requests.size(), 7u);
+  ASSERT_EQ(requests.size(), 5u);
   for (size_t i = 0; i < requests.size(); ++i) {
     EXPECT_EQ(Tag(requests[i].body, "profile_seq"), std::to_string(i));
   }
@@ -677,13 +719,13 @@ TEST_F(ProfileExporterExportTests, HttpTimeoutIsBoundedAndRecoverableTransportEr
   ASSERT_TRUE(exp.Initialize());
   ASSERT_TRUE(exp.Add(CreateTestSample()));
   const auto start = std::chrono::steady_clock::now();
-  EXPECT_TRUE(exp.Export(true));
+  EXPECT_FALSE(exp.Export());
   const auto elapsed = std::chrono::steady_clock::now() - start;
   EXPECT_GE(elapsed, std::chrono::seconds(8));
   EXPECT_LT(elapsed, std::chrono::seconds(15));
   EXPECT_TRUE(server.Error().empty()) << server.Error();
   EXPECT_TRUE(exp.Add(CreateTestSample()));
-  EXPECT_TRUE(exp.Export(true));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::Delivered);
   exp.Cleanup();
   EXPECT_EQ(server.Requests().size(), 2u);
 }
@@ -733,11 +775,13 @@ TEST_F(ProfileExporterExportTests, HttpFailureStillResetsAndAllowsNextExport) {
   };
   ProfileExporter http(&httpConfig, sampleTypes, nullptr, nullptr, nullptr, api);
   ASSERT_TRUE(http.Initialize());
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < 2; ++i) {
     ASSERT_TRUE(http.Add(CreateTestSample()));
-    EXPECT_EQ(http.Export(i == 2), i < 2);
+    EXPECT_FALSE(http.Export());
     EXPECT_EQ(resetCalls, i + 1);
   }
+  ASSERT_TRUE(http.Add(CreateTestSample()));
+  EXPECT_EQ(http.ExportFinal(), FinalExportStatus::NetworkFailed);
   http.Cleanup();
   resets = nullptr;
 }
@@ -751,10 +795,10 @@ TEST_F(ProfileExporterExportTests, HttpCustomDefinitionsSurviveReset) {
   };
   ProfileExporter exp(&httpConfig, definitions);
   ASSERT_TRUE(exp.Initialize());
-  for (int cycle = 0; cycle < 2; ++cycle) {
-    ASSERT_TRUE(exp.Add(CreateTestSample()));
-    ASSERT_TRUE(exp.Export(cycle == 1));
-  }
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  ASSERT_TRUE(exp.Export());
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  ASSERT_EQ(exp.ExportFinal(), FinalExportStatus::Delivered);
   exp.Cleanup();
   ASSERT_TRUE(server.Error().empty()) << server.Error();
   const auto requests = server.Requests();
@@ -766,5 +810,592 @@ TEST_F(ProfileExporterExportTests, HttpCustomDefinitionsSurviveReset) {
         "http-custom-" + std::to_string(i + 1) + ".pprof", requests[i].body
     );
   }
+}
+#endif  // DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+
+// ===========================================================================
+// Failure-safe initialization and exactly-once final delivery
+// ===========================================================================
+
+namespace {
+int serializeFailures = 0;
+int serializeCalls = 0;
+
+ddc_profile_status SerializeWithFailure(
+    ddc_profile* profile,
+    int64_t startNs,
+    int64_t endNs,
+    ddc_profile_sink sink,
+    void* context
+) {
+  ++serializeCalls;
+  if (serializeFailures > 0) {
+    --serializeFailures;
+    return DDC_PROFILE_INTERNAL;
+  }
+  return ddc_profile_serialize(profile, startNs, endNs, sink, context);
+}
+
+dd_win_prof::ProfileEncodingApi FailingSerializeApi(int failures) {
+  serializeFailures = failures;
+  serializeCalls = 0;
+  dd_win_prof::ProfileEncodingApi api;
+  api.serialize = SerializeWithFailure;
+  return api;
+}
+
+ddc_profile_status
+SerializeThrows(ddc_profile*, int64_t, int64_t, ddc_profile_sink, void*) {
+  ++serializeCalls;
+  throw std::runtime_error("serialize failure");
+}
+
+struct FinalCallbackState {
+  int calls = 0;
+  std::vector<uint32_t> results;
+  std::vector<bool> isLast;
+  bool throwOnLast = false;
+};
+
+void DD_WIN_PROF_CALL RecordFinalCallback(const ProfilingData* data, void* userData) {
+  auto& state = *static_cast<FinalCallbackState*>(userData);
+  ++state.calls;
+  state.results.push_back(data->result);
+  state.isLast.push_back(data->is_last != 0);
+  if (state.throwOnLast && data->is_last != 0) {
+    throw std::runtime_error("callback failure");
+  }
+}
+
+class BufferedRumRecords : public IRumRecordProvider {
+ public:
+  std::string applicationId;
+  std::vector<RumViewRecord> views;
+  std::vector<RumSessionRecord> sessions;
+
+  std::string GetApplicationId() const override { return applicationId; }
+  void ConsumeViewRecords(std::vector<RumViewRecord>& records) override {
+    views.swap(records);
+  }
+  void ConsumeSessionRecords(std::vector<RumSessionRecord>& records) override {
+    sessions.swap(records);
+  }
+  std::string GetCurrentSessionId() const override { return {}; }
+};
+
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+Configuration HttpConfigurationWithUrl(const std::string& url) {
+  ScopedEnvironment agent("DD_TRACE_AGENT_URL", url);
+  ScopedEnvironment pipe("DD_TRACE_PIPE_NAME", "");
+  Configuration config;
+  config.SetApiKey("");
+  config.SetExportEnabled(true);
+  config.SetProfilesOutputDirectory({});
+  return config;
+}
+#endif
+
+void ExpectRejectsUse(ProfileExporter& exporter) {
+  EXPECT_FALSE(exporter.Add(CreateTestSample()));
+  EXPECT_FALSE(exporter.Export());
+}
+}  // namespace
+
+TEST_F(ProfileExporterExportTests, FailedInitializationIsNotUsableAndIsSafeToDestroy) {
+  // Invalid UTF-8 in a sample type definition makes the aggregator fail after
+  // symbolication was created.
+  std::vector<SampleValueType> invalidTypes = {{std::string(1, '\xff'), "nanoseconds"}};
+  Sample::SetValuesCount(invalidTypes.size());
+  FinalCallbackState state;
+  auto exp = std::make_unique<ProfileExporter>(
+      config.get(), invalidTypes, nullptr, RecordFinalCallback, &state
+  );
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    SCOPED_TRACE(attempt);
+    EXPECT_FALSE(exp->Initialize());
+    EXPECT_FALSE(exp->IsInitialized());
+    ExpectRejectsUse(*exp);
+    EXPECT_EQ(exp->ExportFinal(), FinalExportStatus::NotInitialized);
+  }
+  exp->Cleanup();
+  exp.reset();
+  EXPECT_EQ(state.calls, 0);
+}
+
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+TEST_F(ProfileExporterExportTests, FailedExporterCreationCanBeRetried) {
+  LocalHttpServer server;
+  // An unparsable agent URL makes exporter creation fail.
+  auto httpConfig = HttpConfigurationWithUrl("http://invalid host:1");
+  ProfileExporter exp(&httpConfig, sampleTypes);
+  ASSERT_FALSE(exp.Initialize());
+  EXPECT_FALSE(exp.IsInitialized());
+  ExpectRejectsUse(exp);
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::NotInitialized);
+
+  httpConfig = HttpConfiguration(server);
+  ASSERT_TRUE(exp.Initialize());
+  EXPECT_TRUE(exp.IsInitialized());
+  EXPECT_FALSE(exp.Initialize());
+  EXPECT_TRUE(exp.IsInitialized());
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  EXPECT_TRUE(exp.Export());
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::Delivered);
+  exp.Cleanup();
+  EXPECT_TRUE(server.Error().empty()) << server.Error();
+  const auto requests = server.Requests();
+  ASSERT_EQ(requests.size(), 2u);
+  EXPECT_EQ(Tag(requests[0].body, "profile_seq"), "0");
+  EXPECT_EQ(Tag(requests[1].body, "profile_seq"), "1");
+}
+#endif
+
+TEST_F(ProfileExporterExportTests, FinalCallbackFailureIsReportedOnceAndSealsExporter) {
+  FinalCallbackState state;
+  state.throwOnLast = true;
+  {
+    ProfileExporter exp(
+        config.get(), sampleTypes, nullptr, RecordFinalCallback, &state
+    );
+    ASSERT_TRUE(exp.Initialize());
+    ASSERT_TRUE(exp.Add(CreateTestSample()));
+    EXPECT_TRUE(exp.Export());
+    ASSERT_TRUE(exp.Add(CreateTestSample()));
+    EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::CallbackFailed);
+    EXPECT_TRUE(exp.IsFinalized());
+    EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::AlreadyFinalized);
+    ExpectRejectsUse(exp);
+    exp.Cleanup();
+    EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::NotInitialized);
+  }
+  ASSERT_EQ(state.calls, 2);
+  EXPECT_EQ(state.isLast, (std::vector<bool>{false, true}));
+  EXPECT_EQ(state.results, (std::vector<uint32_t>{0, 0}));
+}
+
+TEST_F(ProfileExporterExportTests, FinalBuildFailureReportsOneLastErrorToCallback) {
+  FinalCallbackState state;
+  ProfileExporter exp(
+      config.get(),
+      sampleTypes,
+      nullptr,
+      RecordFinalCallback,
+      &state,
+      FailingSerializeApi(1)
+  );
+  ASSERT_TRUE(exp.Initialize());
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::ProfileBuildFailed);
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::AlreadyFinalized);
+  exp.Cleanup();
+  EXPECT_EQ(serializeCalls, 1);
+  ASSERT_EQ(state.calls, 1);
+  EXPECT_EQ(
+      state.results.front(),
+      static_cast<uint32_t>(ProfilingErrorCode::SerializationFailed)
+  );
+  EXPECT_TRUE(state.isLast.front());
+}
+
+TEST_F(ProfileExporterExportTests, FinalInternalErrorNotifiesCallbackOnce) {
+  FinalCallbackState state;
+  serializeCalls = 0;
+  dd_win_prof::ProfileEncodingApi api;
+  api.serialize = SerializeThrows;
+  ProfileExporter exp(
+      config.get(), sampleTypes, nullptr, RecordFinalCallback, &state, api
+  );
+  ASSERT_TRUE(exp.Initialize());
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::InternalError);
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::AlreadyFinalized);
+  ExpectRejectsUse(exp);
+  exp.Cleanup();
+  EXPECT_EQ(serializeCalls, 1);
+  ASSERT_EQ(state.calls, 1);
+  EXPECT_EQ(
+      state.results.front(), static_cast<uint32_t>(ProfilingErrorCode::InternalError)
+  );
+  EXPECT_TRUE(state.isLast.front());
+}
+
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+TEST_F(ProfileExporterExportTests, FinalNetworkFailureIsReportedOnceAndNotRetried) {
+  // 403 is a rejected response; 0 is a transport error.
+  for (const auto status : {403, 0}) {
+    SCOPED_TRACE(status);
+    LocalHttpServer server({status});
+    auto httpConfig = HttpConfiguration(server);
+    {
+      ProfileExporter exp(&httpConfig, sampleTypes);
+      ASSERT_TRUE(exp.Initialize());
+      ASSERT_TRUE(exp.Add(CreateTestSample()));
+      EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::NetworkFailed);
+      EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::AlreadyFinalized);
+      ExpectRejectsUse(exp);
+      exp.Cleanup();
+    }
+    EXPECT_TRUE(server.Error().empty()) << server.Error();
+    EXPECT_EQ(server.Requests().size(), 1u);
+  }
+}
+#endif
+
+TEST_F(ProfileExporterExportTests, FinalLocalWriteFailureIsReported) {
+  const auto missing =
+      fs::temp_directory_path() /
+      ("dd-win-prof-missing-" + std::to_string(::GetCurrentProcessId()) + "-" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_FALSE(fs::exists(missing));
+  exporter->SetDebugPprofPrefix((missing / "profile_").string());
+  exporter->SetDebugPprofFileWritingEnabled(true);
+  ASSERT_TRUE(exporter->Initialize());
+  ASSERT_TRUE(exporter->Add(CreateTestSample()));
+  // Debug file failures never fail an export.
+  EXPECT_TRUE(exporter->Export());
+  ASSERT_TRUE(exporter->Add(CreateTestSample()));
+  const auto status = exporter->ExportFinal();
+  EXPECT_EQ(status, FinalExportStatus::LocalWriteFailed);
+  EXPECT_TRUE(IsExportSuccessful(status));
+  EXPECT_EQ(exporter->ExportFinal(), FinalExportStatus::AlreadyFinalized);
+  EXPECT_FALSE(fs::exists(missing));
+}
+
+TEST_F(ProfileExporterExportTests, FinalExportWithoutSinkIsNotExported) {
+  ASSERT_FALSE(exporter->IsDebugPprofFileWritingEnabled());
+  ASSERT_TRUE(exporter->Initialize());
+  ASSERT_TRUE(exporter->Add(CreateTestSample()));
+  EXPECT_TRUE(exporter->Export());
+  ASSERT_TRUE(exporter->Add(CreateTestSample()));
+  const auto status = exporter->ExportFinal();
+  EXPECT_EQ(status, FinalExportStatus::NotExported);
+  EXPECT_TRUE(IsExportSuccessful(status));
+  EXPECT_EQ(exporter->ExportFinal(), FinalExportStatus::AlreadyFinalized);
+}
+
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+TEST_F(ProfileExporterExportTests, FinalNetworkAndLocalFailureReportsNetwork) {
+  const auto missing =
+      fs::temp_directory_path() /
+      ("dd-win-prof-missing-" + std::to_string(::GetCurrentProcessId()) + "-" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_FALSE(fs::exists(missing));
+  LocalHttpServer server({403});
+  auto httpConfig = HttpConfiguration(server);
+  ProfileExporter exp(&httpConfig, sampleTypes);
+  exp.SetDebugPprofPrefix((missing / "profile_").string());
+  exp.SetDebugPprofFileWritingEnabled(true);
+  ASSERT_TRUE(exp.Initialize());
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::NetworkFailed);
+  exp.Cleanup();
+  EXPECT_TRUE(server.Error().empty()) << server.Error();
+  EXPECT_EQ(server.Requests().size(), 1u);
+  EXPECT_FALSE(fs::exists(missing));
+}
+
+TEST_F(ProfileExporterExportTests, PreSendFailureIsReportedAsBuildFailure) {
+  LocalHttpServer server;
+  auto httpConfig = HttpConfiguration(server);
+  // libdatadog rejects a tag that ends with a colon, so the per-export tags cannot be
+  // prepared and nothing is sent.
+  BufferedRumRecords records;
+  records.applicationId = "app:";
+  ProfileExporter exp(&httpConfig, sampleTypes, &records);
+  ASSERT_TRUE(exp.Initialize());
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  EXPECT_FALSE(exp.Export());
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::ProfileBuildFailed);
+  exp.Cleanup();
+  EXPECT_TRUE(server.Error().empty()) << server.Error();
+  EXPECT_TRUE(server.Requests().empty());
+}
+#endif
+
+TEST_F(ProfileExporterExportTests, InitializeRejectedAfterCleanup) {
+  ASSERT_TRUE(exporter->Initialize());
+  exporter->Cleanup();
+  EXPECT_FALSE(exporter->IsInitialized());
+  EXPECT_FALSE(exporter->Initialize());
+  EXPECT_FALSE(exporter->IsInitialized());
+  EXPECT_EQ(exporter->ExportFinal(), FinalExportStatus::NotInitialized);
+}
+
+TEST_F(ProfileExporterExportTests, CleanupAndDestructionNeverSendTheFinalProfile) {
+  FinalCallbackState state;
+  {
+    ProfileExporter callback(
+        config.get(), sampleTypes, nullptr, RecordFinalCallback, &state
+    );
+    ASSERT_TRUE(callback.Initialize());
+    ASSERT_TRUE(callback.Add(CreateTestSample()));
+    callback.Cleanup();
+    EXPECT_EQ(callback.ExportFinal(), FinalExportStatus::NotInitialized);
+  }
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+  LocalHttpServer server;
+  auto httpConfig = HttpConfiguration(server);
+  {
+    // Destroyed without Cleanup or a final export.
+    ProfileExporter http(&httpConfig, sampleTypes);
+    ASSERT_TRUE(http.Initialize());
+    ASSERT_TRUE(http.Add(CreateTestSample()));
+  }
+  EXPECT_TRUE(server.Requests().empty());
+#endif
+  static_assert(std::is_nothrow_destructible_v<ProfileExporter>);
+  EXPECT_EQ(state.calls, 0);
+}
+
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+TEST_F(ProfileExporterExportTests, FailedFinalDeliveryDoesNotLeakIntoNextSession) {
+  BufferedRumRecords records;
+  // A failed build must still consume the session's RUM records; a failed send
+  // consumes them with the request.
+  for (const bool buildFails : {true, false}) {
+    SCOPED_TRACE(buildFails);
+    {
+      LocalHttpServer server({403});
+      auto httpConfig = HttpConfiguration(server);
+      records.views = {{0, 1, "stale-view", "Stale", {}}};
+      records.sessions = {{0, 1, "stale-session"}};
+      ProfileExporter session(
+          &httpConfig,
+          sampleTypes,
+          &records,
+          nullptr,
+          nullptr,
+          FailingSerializeApi(buildFails ? 1 : 0)
+      );
+      ASSERT_TRUE(session.Initialize());
+      ASSERT_TRUE(session.Add(CreateTestSample()));
+      EXPECT_EQ(
+          session.ExportFinal(),
+          buildFails ? FinalExportStatus::ProfileBuildFailed
+                     : FinalExportStatus::NetworkFailed
+      );
+      session.Cleanup();
+      EXPECT_EQ(server.Requests().size(), buildFails ? 0u : 1u);
+    }
+    EXPECT_TRUE(records.views.empty());
+    EXPECT_TRUE(records.sessions.empty());
+
+    LocalHttpServer server;
+    auto httpConfig = HttpConfiguration(server);
+    records.views = {{0, 1, "fresh-view", "Fresh", {}}};
+    ProfileExporter next(&httpConfig, sampleTypes, &records);
+    ASSERT_TRUE(next.Initialize());
+    ASSERT_TRUE(next.Add(CreateTestSample()));
+    EXPECT_EQ(next.ExportFinal(), FinalExportStatus::Delivered);
+    next.Cleanup();
+    const auto requests = server.Requests();
+    ASSERT_EQ(requests.size(), 1u);
+    EXPECT_EQ(Tag(requests[0].body, "profile_seq"), "0");
+    EXPECT_EQ(Tag(requests[0].body, "rum.view_id"), "fresh-view");
+    EXPECT_EQ(requests[0].body.find("stale-"), std::string::npos);
+  }
+}
+#endif
+
+namespace {
+class OneSampleProvider : public ISamplesProvider {
+ public:
+  size_t MoveSamples(std::vector<Sample>& destination) override {
+    if (_moved) {
+      return 0;
+    }
+    _moved = true;
+    destination.push_back(std::move(*CreateTestSample()));
+    return 1;
+  }
+  const char* GetName() override { return "one-sample"; }
+
+ private:
+  bool _moved = false;
+};
+}  // namespace
+
+TEST_F(ProfileExporterExportTests, SamplesCollectorStopReturnsFinalStatus) {
+  FinalCallbackState state;
+  ProfileExporter exp(config.get(), sampleTypes, nullptr, RecordFinalCallback, &state);
+  ASSERT_TRUE(exp.Initialize());
+  OneSampleProvider provider;
+  SamplesCollector collector(config.get(), &exp);
+  collector.Register(&provider);
+  collector.Start();
+  EXPECT_EQ(collector.Stop(false), FinalExportStatus::Delivered);
+  EXPECT_TRUE(exp.IsFinalized());
+  exp.Cleanup();
+  ASSERT_EQ(state.calls, 1);
+  EXPECT_TRUE(state.isLast.front());
+}
+
+TEST_F(ProfileExporterExportTests, SamplesCollectorStopSkipsFinalExportOnShutdown) {
+  FinalCallbackState state;
+  ProfileExporter exp(config.get(), sampleTypes, nullptr, RecordFinalCallback, &state);
+  ASSERT_TRUE(exp.Initialize());
+  OneSampleProvider provider;
+  SamplesCollector collector(config.get(), &exp);
+  collector.Register(&provider);
+  collector.Start();
+  EXPECT_EQ(collector.Stop(true), std::nullopt);
+  EXPECT_FALSE(exp.IsFinalized());
+  exp.Cleanup(true);
+  EXPECT_EQ(state.calls, 0);
+}
+
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+// ===========================================================================
+// Process-scoped RUM state read by successive exporters
+// ===========================================================================
+
+namespace {
+class RumContextTests : public ProfileExporterExportTests {
+ protected:
+  void TearDown() override {
+    *Profiler::GetConfiguration() = Configuration();
+    ProfileExporterExportTests::TearDown();
+  }
+};
+
+std::vector<std::string> Tags(const std::string& body, const std::string& name) {
+  std::vector<std::string> values;
+  const auto prefix = name + ":";
+  for (auto start = body.find(prefix); start != std::string::npos;
+       start = body.find(prefix, start)) {
+    start += prefix.size();
+    values.push_back(body.substr(start, body.find_first_of(",\"", start) - start));
+  }
+  return values;
+}
+}  // namespace
+
+TEST_F(RumContextTests, AppIdSetBeforeStartReachesTheRunExporter) {
+  LocalHttpServer server;
+  *Profiler::GetConfiguration() = HttpConfiguration(server);
+  Profiler profiler;
+  RumSessionContext session{"app-1", "session-1"};
+  ASSERT_TRUE(profiler.SetRumSession(&session));
+  ASSERT_TRUE(profiler.StartProfiling());
+  profiler.StopProfiling();
+
+  EXPECT_TRUE(server.Error().empty()) << server.Error();
+  const auto requests = server.Requests();
+  ASSERT_EQ(requests.size(), 1u);
+  EXPECT_EQ(Tag(requests[0].body, "rum.application_id"), "app-1");
+}
+
+TEST_F(RumContextTests, AppIdSetDuringRunReachesTheFreshExporterAfterRestart) {
+  LocalHttpServer server;
+  *Profiler::GetConfiguration() = HttpConfiguration(server);
+  Profiler profiler;
+  RumSessionContext session{"app-1", "session-1"};
+  RumViewValues firstView{"view-1", "First"};
+  RumViewValues secondView{"view-2", "Second"};
+
+  ASSERT_TRUE(profiler.StartProfiling());
+  ASSERT_TRUE(profiler.SetRumSession(&session));
+  ASSERT_TRUE(profiler.SetRumView(&firstView));
+  ASSERT_TRUE(profiler.SetRumView(nullptr));
+  profiler.StopProfiling();
+
+  // The first run's exporter is destroyed: these updates reach only the RUM state,
+  // and the second run's exporter reads it.
+  ASSERT_TRUE(profiler.SetRumView(&secondView));
+  ASSERT_TRUE(profiler.SetRumView(nullptr));
+  ASSERT_TRUE(profiler.StartProfiling());
+  profiler.StopProfiling();
+
+  EXPECT_TRUE(server.Error().empty()) << server.Error();
+  const auto requests = server.Requests();
+  ASSERT_EQ(requests.size(), 2u);
+  EXPECT_EQ(Tag(requests[0].body, "rum.application_id"), "app-1");
+  EXPECT_EQ(Tags(requests[0].body, "rum.view_id"), std::vector<std::string>{"view-1"});
+  EXPECT_EQ(Tag(requests[1].body, "rum.application_id"), "app-1");
+  EXPECT_EQ(Tags(requests[1].body, "rum.view_id"), std::vector<std::string>{"view-2"});
+}
+
+TEST_F(RumContextTests, ConcurrentRumUpdatesAreExportedExactlyOnce) {
+  LocalHttpServer server;
+  auto httpConfig = HttpConfiguration(server);
+  Profiler profiler;
+  ProfileExporter exp(&httpConfig, sampleTypes, &profiler);
+  ASSERT_TRUE(exp.Initialize());
+
+  constexpr size_t viewCount = 200;
+  std::atomic<bool> done = false;
+  std::thread writer([&] {
+    RumSessionContext session{"app-1", "session-1"};
+    EXPECT_TRUE(profiler.SetRumSession(&session));
+    for (size_t i = 0; i < viewCount; ++i) {
+      EXPECT_TRUE(profiler.EnterView("page"));
+      EXPECT_TRUE(profiler.LeaveCurrentView());
+      if (i % 20 == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    done = true;
+  });
+  do {
+    EXPECT_TRUE(exp.Add(CreateTestSample()));
+    EXPECT_TRUE(exp.Export());
+  } while (!done);
+  writer.join();
+  EXPECT_TRUE(exp.Add(CreateTestSample()));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::Delivered);
+  exp.Cleanup();
+
+  EXPECT_TRUE(server.Error().empty()) << server.Error();
+  const auto requests = server.Requests();
+  ASSERT_GE(requests.size(), 2u);
+  std::vector<std::string> viewIds;
+  for (const auto& request : requests) {
+    for (auto& id : Tags(request.body, "rum.view_id")) viewIds.push_back(id);
+  }
+  EXPECT_EQ(viewIds.size(), viewCount);
+  EXPECT_EQ(std::set<std::string>(viewIds.begin(), viewIds.end()).size(), viewCount);
+  EXPECT_EQ(Tag(requests.back().body, "rum.application_id"), "app-1");
+}
+
+TEST_F(RumContextTests, CallbackRunDiscardsRecordsAndLaterHttpRunSendsOnlyNewOnes) {
+  LocalHttpServer server;
+  auto httpConfig = HttpConfiguration(server);
+  Profiler profiler;
+  RumSessionContext session{"app-1", "session-1"};
+  RumViewValues callbackView{"view-callback", ""};
+  RumViewValues httpView{"view-http", ""};
+  ASSERT_TRUE(profiler.SetRumSession(&session));
+  ASSERT_TRUE(profiler.SetRumView(&callbackView));
+  ASSERT_TRUE(profiler.SetRumView(nullptr));
+
+  FinalCallbackState state;
+  {
+    ProfileExporter callbackRun(
+        config.get(), sampleTypes, &profiler, RecordFinalCallback, &state
+    );
+    ASSERT_TRUE(callbackRun.Initialize());
+    EXPECT_EQ(callbackRun.ExportFinal(), FinalExportStatus::Delivered);
+    callbackRun.Cleanup();
+  }
+  ASSERT_TRUE(profiler.SetRumView(&httpView));
+  ASSERT_TRUE(profiler.SetRumView(nullptr));
+  {
+    ProfileExporter httpRun(&httpConfig, sampleTypes, &profiler);
+    ASSERT_TRUE(httpRun.Initialize());
+    EXPECT_EQ(httpRun.ExportFinal(), FinalExportStatus::Delivered);
+    httpRun.Cleanup();
+  }
+
+  EXPECT_EQ(state.calls, 1);
+  EXPECT_TRUE(server.Error().empty()) << server.Error();
+  const auto requests = server.Requests();
+  ASSERT_EQ(requests.size(), 1u);
+  EXPECT_EQ(Tag(requests[0].body, "rum.application_id"), "app-1");
+  EXPECT_EQ(
+      Tags(requests[0].body, "rum.view_id"), std::vector<std::string>{"view-http"}
+  );
+  EXPECT_EQ(requests[0].body.find("view-callback"), std::string::npos);
 }
 #endif  // DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER

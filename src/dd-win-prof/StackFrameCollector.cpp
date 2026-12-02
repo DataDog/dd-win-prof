@@ -4,10 +4,114 @@
 
 #include "StackFrameCollector.h"
 
+#include <atomic>
+
+#include "Log.h"
+#include "OsSpecificApi.h"
 #include "pch.h"
 
-StackFrameCollector::NtQueryInformationThreadDelegate_t
-    StackFrameCollector::s_ntQueryInformationThreadDelegate = nullptr;
+#if !defined(_M_X64)
+#error "The TEB offset below and the unwinding code are x64-specific"
+#endif
+
+namespace {
+using LoaderFlagsState = StackFrameCollector::LoaderFlagsState;
+
+// TEB::SameTebFlags and its LoadOwner and LoaderWorker bits (x64, from the ntdll
+// symbols). One of them is set while the thread runs the loader.
+constexpr size_t SameTebFlagsOffset = 0x17EE;
+constexpr USHORT LoadOwnerFlag = 0x1000;
+constexpr USHORT LoaderWorkerFlag = 0x2000;
+constexpr USHORT LoaderFlags = LoadOwnerFlag | LoaderWorkerFlag;
+constexpr ULONG DllLoadedReason = 1;  // LDR_DLL_NOTIFICATION_REASON_LOADED
+
+std::atomic<LoaderFlagsState> s_loaderFlagsState{LoaderFlagsState::NotVerified};
+std::atomic<USHORT> s_mismatchFlags{0};
+std::atomic<bool> s_isMismatchInLoader{false};
+std::atomic<bool> s_isMismatchLogged{false};
+std::atomic<PVOID> s_dllNotificationCookie{nullptr};
+std::once_flag s_dllNotificationRegistration;
+
+USHORT GetSameTebFlags(const void* pTeb) {
+  return *reinterpret_cast<const USHORT*>(
+      reinterpret_cast<const BYTE*>(pTeb) + SameTebFlagsOffset
+  );
+}
+
+bool IsLoaderThread(const NT_TIB* pThreadTib) {
+  return (GetSameTebFlags(pThreadTib) & LoaderFlags) != 0;
+}
+
+// Also called inside the loader: no allocation, lock or log
+void CheckCurrentThreadLoaderFlags(bool isInLoader) {
+  USHORT flags = GetSameTebFlags(::NtCurrentTeb());
+  if (((flags & LoaderFlags) != 0) == isInLoader) {
+    if (isInLoader) {
+      auto notVerified = LoaderFlagsState::NotVerified;
+      s_loaderFlagsState.compare_exchange_strong(
+          notVerified, LoaderFlagsState::Verified
+      );
+    }
+    return;
+  }
+  s_mismatchFlags = flags;
+  s_isMismatchInLoader = isInLoader;
+  s_loaderFlagsState = LoaderFlagsState::Mismatch;
+}
+
+// Runs on the thread that loads the module, inside the loader
+VOID CALLBACK OnDllNotification(ULONG reason, const void*, PVOID) {
+  if (reason == DllLoadedReason) {
+    CheckCurrentThreadLoaderFlags(true);
+  }
+}
+
+void RegisterDllNotification() {
+  if ((OsSpecificApi::LdrRegisterDllNotification == nullptr) ||
+      (OsSpecificApi::LdrUnregisterDllNotification == nullptr)) {
+    return;
+  }
+  PVOID cookie = nullptr;
+  if (OsSpecificApi::LdrRegisterDllNotification(
+          0, OnDllNotification, nullptr, &cookie
+      ) == 0) {
+    s_dllNotificationCookie = cookie;
+  }
+}
+}  // namespace
+
+void StackFrameCollector::CheckLoaderFlags() {
+  CheckCurrentThreadLoaderFlags(false);
+  std::call_once(s_dllNotificationRegistration, RegisterDllNotification);
+
+  if ((s_loaderFlagsState == LoaderFlagsState::Mismatch) &&
+      !s_isMismatchLogged.exchange(true)) {
+    Log::Error(
+        "TEB loader flags are ",
+        std::format("{:#06x}", s_mismatchFlags.load()),
+        s_isMismatchInLoader ? " inside the loader (expected one of the "
+                             : " outside the loader (expected none of the ",
+        std::format("{:#06x}", LoaderFlags),
+        " bits): stacks are no longer captured."
+    );
+  }
+}
+
+// Never called from the notification callback
+void StackFrameCollector::UnregisterDllNotification() {
+  PVOID cookie = s_dllNotificationCookie.exchange(nullptr);
+  if (cookie != nullptr) {
+    OsSpecificApi::LdrUnregisterDllNotification(cookie);
+  }
+}
+
+StackFrameCollector::LoaderFlagsState StackFrameCollector::GetLoaderFlagsState() {
+  return s_loaderFlagsState;
+}
+
+void StackFrameCollector::SetLoaderFlagsState(LoaderFlagsState state) {
+  s_loaderFlagsState = state;
+}
 
 StackFrameCollector::StackFrameCollector() {}
 
@@ -34,10 +138,32 @@ bool StackFrameCollector::CaptureStack(
   // frames; the caller (StackSamplerLoop) does not read it back, so we avoid
   // the ~1.2 KB-per-sample copy that a const-ref + local snapshot would cost.
 
+  // without trusted loader flags, unwinding a thread in the loader could deadlock
+  if (s_loaderFlagsState == LoaderFlagsState::Mismatch) {
+    return false;
+  }
+
   // Get thread stack limits:
   DWORD64 stackLimit = 0;
   DWORD64 stackBase = 0;
-  TryGetThreadStackBoundaries(hThread, &stackLimit, &stackBase);
+  const NT_TIB* pThreadTib = GetThreadTib(hThread);
+  if (pThreadTib != nullptr) {
+    // A thread that maps or unmaps a module can hold the lock taken by
+    // RtlLookupFunctionEntry(): unwinding it while it is suspended would deadlock.
+    // Only its current frame is kept, followed by the truncation marker.
+    if (IsLoaderThread(pThreadTib)) {
+      if (maxFramesCount < 2) {
+        return false;
+      }
+      pFrames[0] = seedContext.Rip;
+      pFrames[1] = 0;
+      framesCount = 2;
+      isTruncated = true;
+      return true;
+    }
+    stackBase = reinterpret_cast<DWORD64>(pThreadTib->StackBase);
+    stackLimit = reinterpret_cast<DWORD64>(pThreadTib->StackLimit);
+  }
 
   uint64_t imageBaseAddress = 0;
   UNWIND_HISTORY_TABLE historyTable;
@@ -213,34 +339,17 @@ typedef struct _THREAD_BASIC_INFORMATION {
   KPRIORITY BasePriority;
 } THREAD_BASIC_INFORMATION, *PTHREAD_BASIC_INFORMATION;
 
-bool StackFrameCollector::TryGetThreadStackBoundaries(
-    HANDLE threadHandle, DWORD64* pStackLimit, DWORD64* pStackBase
-) {
-  *pStackLimit = *pStackBase = 0;
-  NtQueryInformationThreadDelegate_t ntQueryInformationThreadDelegate =
-      s_ntQueryInformationThreadDelegate;
-  if (nullptr == ntQueryInformationThreadDelegate) {
-    HMODULE moduleHandle = ::GetModuleHandleW(L"ntdll.dll");
-    if (NULL == moduleHandle) {
-      moduleHandle = ::LoadLibraryW(L"ntdll.dll");
-    }
-
-    if (NULL != moduleHandle) {
-      ntQueryInformationThreadDelegate =
-          reinterpret_cast<NtQueryInformationThreadDelegate_t>(
-              GetProcAddress(moduleHandle, "NtQueryInformationThread")
-          );
-      s_ntQueryInformationThreadDelegate = ntQueryInformationThreadDelegate;
-    }
+// The TEB starts with the NT_TIB
+const NT_TIB* StackFrameCollector::GetThreadTib(HANDLE threadHandle) {
+  // Called while the target thread is suspended: a loader function such as
+  // GetModuleHandle() here would deadlock if the thread holds a loader lock.
+  if (OsSpecificApi::NtQueryInformationThread == nullptr) {
+    return nullptr;
   }
-  if (nullptr == ntQueryInformationThreadDelegate) {
-    return false;
-  }
-
   THREAD_BASIC_INFORMATION threadBasicInfo;
   ULONG threadInfoResultSize;
   bool hasThreadInfo =
-      (0 == ntQueryInformationThreadDelegate(
+      (0 == OsSpecificApi::NtQueryInformationThread(
                 threadHandle,
                 ThreadInfoClass_ThreadBasicInformation,
                 &threadBasicInfo,
@@ -249,15 +358,9 @@ bool StackFrameCollector::TryGetThreadStackBoundaries(
             ));
   hasThreadInfo =
       hasThreadInfo && (threadInfoResultSize <= sizeof(THREAD_BASIC_INFORMATION));
-
-  if (hasThreadInfo) {
-    NT_TIB* pThreadTib = static_cast<NT_TIB*>(threadBasicInfo.TebBaseAddress);
-    if (nullptr != pThreadTib) {
-      *pStackBase = reinterpret_cast<DWORD64>(pThreadTib->StackBase);
-      *pStackLimit = reinterpret_cast<DWORD64>(pThreadTib->StackLimit);
-      return true;
-    }
+  if (!hasThreadInfo) {
+    return nullptr;
   }
 
-  return false;
+  return static_cast<const NT_TIB*>(threadBasicInfo.TebBaseAddress);
 }

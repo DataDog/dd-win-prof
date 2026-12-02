@@ -59,7 +59,7 @@ To omit obfuscation tools from the build, pass `-DDD_WIN_PROF_BUILD_OBFUSCATION=
 |---|---|
 | `DD_WIN_PROF_BUILD_TESTS` | Unit tests (also fetches GoogleTest) |
 | `DD_WIN_PROF_BUILD_RUNNER` | The Runner test application |
-| `DD_WIN_PROF_BUILD_INJECTOR` | The ProfilerInjector utility |
+| `DD_WIN_PROF_BUILD_UIAPP` | The UIApp test application |
 | `DD_WIN_PROF_BUILD_OBFUSCATION` | The obfuscation tools (requires the DIA SDK) |
 | `DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER` | Standalone HTTP exporter via `libdatadog` (ON for top-level builds, OFF for embedded/SDK consumers) |
 

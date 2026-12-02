@@ -23,7 +23,8 @@ StackSamplerLoop::StackSamplerLoop(
     : _samplingPeriod(pConfiguration->CpuWallTimeSamplingPeriod()),
       _cpuThreadsThreshold(pConfiguration->CpuThreadsThreshold()),
       _walltimeThreadsThreshold(pConfiguration->WalltimeThreadsThreshold()),
-      _shutdownRequested(false),
+      _stopEvent(::CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+      _stopRequested(false),
       _pThreadList(pThreadList),
       _pCpuTimeProvider(pCpuTimeProvider),
       _pWallTimeProvider(pWallTimeProvider),
@@ -40,39 +41,87 @@ StackSamplerLoop::StackSamplerLoop(
   if (!pConfiguration->IsCpuProfilingEnabled()) {
     _pCpuTimeProvider = nullptr;
   }
+  if (!pConfiguration->IsWallTimeProfilingEnabled()) {
+    _pWallTimeProvider = nullptr;
+  }
 }
 
 StackSamplerLoop::~StackSamplerLoop() { Stop(); }
 
-void StackSamplerLoop::Start() {
+bool StackSamplerLoop::Start() {
+  std::lock_guard<std::mutex> lifecycleLock(_lifecycleMutex);
+
   // avoid consuming resources if neither cpu nor walltime profiling is enabled
   if ((_pCpuTimeProvider == nullptr) && (_pWallTimeProvider == nullptr)) {
-    return;
+    return true;
   }
 
+  if (_pLoopThread != nullptr) {
+    Log::Warn("StackSamplerLoop is already running.");
+    return true;
+  }
+
+  if (_hasStarted || IsStopRequested()) {
+    Log::Warn("StackSamplerLoop cannot be restarted: create a new instance.");
+    return false;
+  }
+
+  if (!_stopEvent.IsValid()) {
+    Log::Error("Failed to create the StackSamplerLoop stop event.");
+    return false;
+  }
+
+  _hasStarted = true;
   _pLoopThread = std::make_unique<std::thread>([this] {
     OpSysTools::SetNativeThreadName(ThreadName);
     MainLoop();
   });
+  return true;
 }
 
 void StackSamplerLoop::Stop() {
-  _shutdownRequested = true;
+  std::lock_guard<std::mutex> lifecycleLock(_lifecycleMutex);
+
+  _stopRequested.store(true, std::memory_order_release);
+  if (_stopEvent.IsValid()) {
+    ::SetEvent(_stopEvent);
+  }
 
   if (_pLoopThread != nullptr) {
     try {
       _pLoopThread->join();
       _pLoopThread.reset();
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+      Log::Error("Failed to join the StackSamplerLoop thread: ", e.what());
     }
   }
 }
 
+bool StackSamplerLoop::IsStopRequested() const {
+  return _stopRequested.load(std::memory_order_acquire);
+}
+
 void StackSamplerLoop::MainLoop() {
   DWORD samplingPeriodMs = static_cast<DWORD>(_samplingPeriod.count() / 1000000);
-  while (!_shutdownRequested) {
+  for (;;) {
+    // same timeout as a ::Sleep() to keep the sampling cadence, but Stop() ends
+    // the wait immediately
+    if (samplingPeriodMs == 0) {
+      // A zero-timeout wait only polls; preserve the previous scheduler yield.
+      ::Sleep(0);
+    }
+    DWORD waitResult = ::WaitForSingleObject(_stopEvent, samplingPeriodMs);
+    if (waitResult != WAIT_TIMEOUT) {
+      if (waitResult == WAIT_FAILED) {
+        Log::Error(
+            "StackSamplerLoop failed to wait for its stop event. Error code: ",
+            ::GetLastError()
+        );
+      }
+      break;
+    }
+
     try {
-      ::Sleep(samplingPeriodMs);
       MainLoopIteration();
     } catch (...) {
       Log::Error("Unknown Exception in StackSamplerLoop::MainLoop.");
@@ -85,7 +134,7 @@ void StackSamplerLoop::MainLoopIteration() {
     CpuProfilingIteration();
   }
 
-  if (_pWallTimeProvider != nullptr) {
+  if ((_pWallTimeProvider != nullptr) && !IsStopRequested()) {
     WalltimeProfilingIteration();
   }
 }
@@ -96,7 +145,7 @@ void StackSamplerLoop::CpuProfilingIteration() {
   uint32_t sampledThreadsCount = (std::min)(managedThreadsCount, _cpuThreadsThreshold);
   std::shared_ptr<ThreadInfo> pThreadInfo = nullptr;
 
-  for (uint32_t i = 0; i < sampledThreadsCount && !_shutdownRequested; i++) {
+  for (uint32_t i = 0; i < sampledThreadsCount && !IsStopRequested(); i++) {
     pThreadInfo = _pThreadList->LoopNext(_iteratorCpuTime);
     if (pThreadInfo != nullptr) {
       // don't sample the sampling thread
@@ -181,6 +230,10 @@ void StackSamplerLoop::WalltimeProfilingIteration() {
   std::shared_ptr<ThreadInfo> pThreadInfo = nullptr;
 
   do {
+    if (IsStopRequested()) {
+      break;
+    }
+
     pThreadInfo = _pThreadList->LoopNext(_iteratorWallTime);
 
     // either the list is empty or iterator is not in the array range
@@ -228,7 +281,7 @@ void StackSamplerLoop::WalltimeProfilingIteration() {
     pThreadInfo.reset();
     i++;
 
-  } while (i < sampledThreadsCount && !_shutdownRequested);
+  } while (i < sampledThreadsCount);
 }
 
 void StackSamplerLoop::CollectOneThreadSample(
@@ -238,6 +291,8 @@ void StackSamplerLoop::CollectOneThreadSample(
     PROFILING_TYPE profilingType,
     ULONG waitingReason
 ) {
+  StackFrameCollector::CheckLoaderFlags();
+
   // Suspend the thread AND grab its CONTEXT in one shot. The CONTEXT acts both
   // as the suspend-fence (per Raymond Chen) and as the unwind seed below, so we
   // pay for a single GetThreadContext per sample instead of two.

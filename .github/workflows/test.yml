@@ -73,12 +73,24 @@ jobs:
           -OutputRoot "${{ runner.temp }}/ui-hangs" `
           -KeepArtifacts
 
+    - name: Run UI restart soak
+      if: matrix.configuration == 'Release'
+      shell: pwsh
+      timeout-minutes: 5
+      run: |
+        pwsh src/integration-tests/test_restart_soak.ps1 `
+          -Config Release `
+          -Sessions 50 `
+          -OutputRoot "${{ runner.temp }}/restart-soak"
+
     - name: Upload UI-hang diagnostics on failure
       if: failure() && matrix.configuration == 'Release'
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: ui-hang-diagnostics
-        path: ${{ runner.temp }}/ui-hangs
+        path: |
+          ${{ runner.temp }}/ui-hangs
+          ${{ runner.temp }}/restart-soak
 
     - name: Set up Go (for prof-analyze)
       if: matrix.configuration == 'Release'
@@ -139,8 +151,6 @@ jobs:
           src/reference/dd-win-prof.dll
           src/reference/dd-win-prof.lib
           src/reference/dd-win-prof.pdb
-          build/src/ProfilerInjector/${{ matrix.configuration }}/ProfilerInjector.exe
-          build/src/ProfilerInjector/${{ matrix.configuration }}/ProfilerInjector.pdb
           build/src/Runner/${{ matrix.configuration }}/Runner.exe
           build/src/Runner/${{ matrix.configuration }}/Runner.pdb
           build/src/UIApp/${{ matrix.configuration }}/UIApp.exe
@@ -265,8 +275,3 @@ jobs:
 
     - name: Check formatting
       run: cmake --build build --target check-format
-
-  e2e-tests:
-    needs: test
-    if: success()
-    uses: ./.github/workflows/e2e.yml

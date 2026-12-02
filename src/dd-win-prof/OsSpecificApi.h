@@ -4,9 +4,27 @@
 
 #pragma once
 
+#include <winternl.h>
+
 #include "pch.h"
 
 namespace OsSpecificApi {
+typedef NTSTATUS(WINAPI* NtQueryInformationThread_)(HANDLE, int, PVOID, ULONG, PULONG);
+typedef VOID(CALLBACK* DllNotificationCallback_)(ULONG, const void*, PVOID);
+typedef NTSTATUS(NTAPI* LdrRegisterDllNotification_)(
+    ULONG, DllNotificationCallback_, PVOID, PVOID*
+);
+typedef NTSTATUS(NTAPI* LdrUnregisterDllNotification_)(PVOID);
+
+extern NtQueryInformationThread_ NtQueryInformationThread;
+extern LdrRegisterDllNotification_ LdrRegisterDllNotification;
+extern LdrUnregisterDllNotification_ LdrUnregisterDllNotification;
+
+// Resolves the ntdll functions above, once. Call it before any profiler thread starts:
+// the sampling paths call NtQueryInformationThread while a thread is suspended, where
+// a loader call could deadlock. Fails if NtQueryInformationThread is missing.
+bool InitializeNtDllFunctions();
+
 std::chrono::milliseconds GetThreadCpuTime(HANDLE hThread);
 
 //    isRunning,        cpu time          , failed

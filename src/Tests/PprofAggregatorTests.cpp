@@ -105,7 +105,7 @@ TEST_F(PprofAggregatorTest, IntegrationWithProfileExporterAndDebugFileWriting) {
   exporter.SetDebugPprofFileWritingEnabled(true);
   exporter.SetDebugPprofPrefix((dir / "profile_").string());
   ASSERT_TRUE(exporter.Initialize());
-  ASSERT_TRUE(exporter.Export(true));
+  ASSERT_EQ(exporter.ExportFinal(), FinalExportStatus::NotExported);
   exporter.Cleanup();
   bool found = false;
   for (const auto& f : fs::directory_iterator(dir))

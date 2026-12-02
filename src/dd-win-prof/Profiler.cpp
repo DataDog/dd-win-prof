@@ -5,26 +5,61 @@
 #include "Profiler.h"
 
 #include <random>
+#include <type_traits>
 
 #include "Log.h"
-#include "SampleValueTypeProvider.h"
-#include "SamplesCollector.h"
+#include "OsSpecificApi.h"
+#include "ProfileExporter.h"
+#include "ProfilingConstants.h"
 #include "pch.h"
 
 Profiler* Profiler::_this = nullptr;
 std::unique_ptr<Configuration> Profiler::_pConfiguration =
     std::make_unique<Configuration>();
 
-Profiler::Profiler()
-    : _isStarted(false),
-      _pThreadList(std::make_unique<ThreadList>()),
-      _pStackSamplerLoop(nullptr) {
+Profiler::Profiler() : _isStarted(false), _pThreadList(std::make_unique<ThreadList>()) {
   _this = this;
 }
 
 Profiler::~Profiler() {
   _this = nullptr;
   _isStarted = false;
+}
+
+namespace {
+// StopProfiling holds _lifecycleMutex while it runs the final export on its own thread
+// and while it waits for the exporter thread to finish a periodic export. A call from
+// the callback must therefore fail before taking the lock instead of deadlocking.
+bool IsCalledFromProfilingCallback(const char* api) {
+  if (!ProfileExporter::IsInsideProfilingCallback()) {
+    return false;
+  }
+  Log::Error(api, " cannot be called from the profiling callback.");
+  return true;
+}
+}  // namespace
+
+bool Profiler::Setup(const ProfilerConfig* pSettings) {
+  if (IsCalledFromProfilingCallback("SetupProfiler()")) {
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(_lifecycleMutex);
+  if (_isStarted.load(std::memory_order_relaxed)) {
+    Log::Warn("SetupProfiler() cannot be called while the profiler is running.");
+    return false;
+  }
+
+  auto candidate =
+      Configuration::Create(pSettings, _callbackRegistration.DeliveryMode());
+  if (!candidate.has_value()) {
+    return false;
+  }
+
+  // The commit cannot fail halfway, so a failed setup keeps every committed value.
+  static_assert(std::is_nothrow_move_assignable_v<Configuration>);
+  *_pConfiguration = std::move(*candidate);
+  return true;
 }
 
 bool Profiler::SetProfilingDataCallback(
@@ -34,16 +69,41 @@ bool Profiler::SetProfilingDataCallback(
     Log::Error("A profiling callback context requires a callback");
     return false;
   }
-  if (_callbackRegistrationFrozen.load(std::memory_order_acquire) || IsStarted()) {
+
+  if (IsCalledFromProfilingCallback("SetupProfilingDataCallback()")) {
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(_lifecycleMutex);
+  if (_isStarted.load(std::memory_order_relaxed)) {
     Log::Error("Cannot change the profiling callback while the profiler is running");
     return false;
   }
-  _profilingDataCallback = callback;
-  _profilingDataCallbackUserData = userData;
+
+  _callbackRegistration = {callback, userData};
   return true;
 }
 
+ProfilingDataCallback Profiler::GetProfilingDataCallback() const {
+  std::lock_guard<std::mutex> lock(_lifecycleMutex);
+  return _callbackRegistration.callback;
+}
+
+void* Profiler::GetProfilingDataCallbackUserData() const {
+  std::lock_guard<std::mutex> lock(_lifecycleMutex);
+  return _callbackRegistration.userData;
+}
+
+ProfileDeliveryMode Profiler::GetDeliveryMode() const {
+  std::lock_guard<std::mutex> lock(_lifecycleMutex);
+  return _callbackRegistration.DeliveryMode();
+}
+
 bool Profiler::StartProfiling() {
+  if (IsCalledFromProfilingCallback("StartProfiler()")) {
+    return false;
+  }
+
   std::lock_guard<std::mutex> lock(_lifecycleMutex);
 
   if (_isStarted.load(std::memory_order_relaxed)) {
@@ -51,9 +111,14 @@ bool Profiler::StartProfiling() {
     return false;
   }
 
+  // Setup and registration wait for this lock and are rejected while the run is
+  // started, so this run keeps the configuration and registration it sees here.
+  Configuration* const configuration = _pConfiguration.get();
+  const auto callbackRegistration = _callbackRegistration;
+
   // no needed to look at env var to enable profiler
   // --> used only as kill switch to disable it
-  if (_pConfiguration->IsProfilerExplicitlyDisabled()) {
+  if (configuration->IsProfilerExplicitlyDisabled()) {
     Log::Info(
         "Profiler is explicitly disabled: check following environment variable "
         "DD_PROFILING_ENABLED"
@@ -61,55 +126,16 @@ bool Profiler::StartProfiling() {
     return false;
   }
 
-  if (!_pConfiguration->ValidateTransportConfig(GetDeliveryMode())) {
+  if (!configuration->ValidateTransportConfig(callbackRegistration.DeliveryMode())) {
     return false;
   }
 
   Log::Info("Starting profiler...");
 
-  // ThreadInfo objects live for the lifetime of the process. Clear the
-  // previous session's timestamps, hang marker, CPU baseline, and sampler
-  // iterators before creating a new sampling loop.
-  _pThreadList->ResetProfilingState();
-
-  auto valueTypeProvider = SampleValueTypeProvider();
-
-  _pCpuTimeProvider = std::make_unique<CpuTimeProvider>(valueTypeProvider);
-  _pCpuWallTimeProvider = std::make_unique<WallTimeProvider>(valueTypeProvider);
-  _pUiHangProvider = std::make_unique<UiHangProvider>(valueTypeProvider);
-
-  // create the thread responsible for looping through the thread list
-  _pStackSamplerLoop = std::make_unique<StackSamplerLoop>(
-      _pConfiguration.get(),
-      _pThreadList.get(),
-      _pCpuTimeProvider.get(),
-      _pCpuWallTimeProvider.get(),
-      this,
-      this
-  );
-
-  // get the values definition from the different providers...
-  auto const& sampleTypeDefinitions = valueTypeProvider.GetValueTypes();
-  Sample::SetValuesCount(sampleTypeDefinitions.size());
-
-  //... and pass them to the exporter
-  _pProfileExporter = std::make_unique<ProfileExporter>(
-      _pConfiguration.get(),
-      sampleTypeDefinitions,
-      this,
-      _profilingDataCallback,
-      _profilingDataCallbackUserData
-  );
-  _callbackRegistrationFrozen.store(true, std::memory_order_release);
-
-  // Initialize the ProfileExporter
-  if (!_pProfileExporter->Initialize()) {
-    _pProfileExporter.reset();
-    _pStackSamplerLoop.reset();
-    _pUiHangProvider.reset();
-    _pCpuWallTimeProvider.reset();
-    _pCpuTimeProvider.reset();
-    _callbackRegistrationFrozen.store(false, std::memory_order_release);
+  if (!OsSpecificApi::InitializeNtDllFunctions()) {
+    Log::Error(
+        "NtQueryInformationThread is not found in ntdll.dll: profiling disabled."
+    );
     return false;
   }
 
@@ -117,40 +143,29 @@ bool Profiler::StartProfiling() {
   // hang detection from working (i.e. MonitorWindowHangs() will fail)
   InitializeWindowHangs();
 
-  // Flush buffered RUM application ID to the exporter
-  {
-    std::shared_lock lock(_rumContextMutex);
-    if (!_rumApplicationId.empty()) {
-      _pProfileExporter->SetRumApplicationId(_rumApplicationId);
-    }
-  }
-
-  // create the samples collector and pass it the exporter
-  _pSamplesCollector = std::make_unique<SamplesCollector>(
-      _pConfiguration.get(), _pProfileExporter.get()
+  // The candidate stays private until it is fully started: a failed start has already
+  // released everything it created.
+  auto session = std::make_unique<ProfilingSession>(
+      ++_lastSessionId,
+      *configuration,
+      callbackRegistration.callback,
+      callbackRegistration.userData,
+      ProfilingSession::ProcessServices{_pThreadList.get(), this, this, this}
   );
-
-  // register the providers to the collector
-  if (_pConfiguration->IsCpuProfilingEnabled()) {
-    _pSamplesCollector->Register(_pCpuTimeProvider.get());
+  if (!session->Start()) {
+    return false;
   }
 
-  if (_pConfiguration->IsWallTimeProfilingEnabled()) {
-    _pSamplesCollector->Register(_pCpuWallTimeProvider.get());
-  }
-
-  // no configuration needed because enabled only when starting to monitor hang
-  _pSamplesCollector->Register(_pUiHangProvider.get());
-
-  // start processing
-  _pSamplesCollector->Start();
-  _pStackSamplerLoop->Start();
-
+  _pSession = std::move(session);
   _isStarted = true;
   return true;
 }
 
 bool Profiler::MonitorWindowHangs(HWND hWnd) {
+  if (IsCalledFromProfilingCallback("MonitorWindowHangs()")) {
+    return false;
+  }
+
   std::lock_guard<std::mutex> lock(_lifecycleMutex);
 
   if (!_isStarted.load(std::memory_order_relaxed)) {
@@ -165,23 +180,14 @@ bool Profiler::MonitorWindowHangs(HWND hWnd) {
     return false;
   }
 
-  // create the UiHangDetector (hook is thread-specific, so no DLL hMod)
-  if (_pUiHangDetector != nullptr) {
-    Log::Warn("Impossible to monitor more than one window for UI hang detection.");
-    return false;
-  }
-
-  auto pUiHangDetector = std::make_unique<UiHangDetector>(
-      _hangProbeMessageId, _pUiHangProvider.get(), this
-  );
-  bool success = pUiHangDetector->MonitorWindowHangs(hWnd, _pThreadList.get());
-  if (success) {
-    _pUiHangDetector = std::move(pUiHangDetector);
-  }
-  return success;
+  return _pSession->MonitorWindowHangs(hWnd, _hangProbeMessageId);
 }
 
 void Profiler::StopProfiling(bool shutdownOngoing) {
+  if (IsCalledFromProfilingCallback("StopProfiler()")) {
+    return;
+  }
+
   std::lock_guard<std::mutex> lock(_lifecycleMutex);
 
   // avoid being stopped multiple times
@@ -194,38 +200,8 @@ void Profiler::StopProfiling(bool shutdownOngoing) {
 
   _isStarted = false;
 
-  // Signal SamplesCollector if we're in shutdown mode to stop exports immediately
-  if (shutdownOngoing) {
-    SamplesCollector::SignalShutdown();
-  }
-
-  // Stop the UI hang detector first
-  if (_pUiHangDetector != nullptr) {
-    _pUiHangDetector->Stop();
-    _pUiHangDetector.reset();
-  }
-
-  if (_pStackSamplerLoop != nullptr) {
-    _pStackSamplerLoop->Stop();
-    _pStackSamplerLoop.reset();
-  }
-
-  if (_pSamplesCollector != nullptr) {
-    _pSamplesCollector->Stop(shutdownOngoing);
-    _pSamplesCollector.reset();
-  }
-
-  // Explicitly clean up ProfileExporter with shutdown detection
-  if (_pProfileExporter != nullptr) {
-    // Use the parameter to decide cleanup approach
-    _pProfileExporter->Cleanup(shutdownOngoing);
-    _pProfileExporter.reset();
-  }
-  _callbackRegistrationFrozen.store(false, std::memory_order_release);
-
-  _pUiHangProvider.reset();
-  _pCpuWallTimeProvider.reset();
-  _pCpuTimeProvider.reset();
+  _pSession->Stop(shutdownOngoing);
+  _pSession.reset();
 
   Log::Info("Profiler stopped...");
 }
@@ -323,17 +299,13 @@ bool Profiler::SetRumSession(const RumSessionContext* pContext) {
 
   std::unique_lock lock(_rumContextMutex);
 
-  // Application ID: write-once, buffered until exporter exists
+  // Application ID: write-once, read by each exporter at export time
   if (!_rumApplicationId.empty() && _rumApplicationId != pContext->application_id) {
     return false;
   }
 
   if (_rumApplicationId.empty()) {
     _rumApplicationId = pContext->application_id;
-
-    if (_pProfileExporter != nullptr) {
-      _pProfileExporter->SetRumApplicationId(_rumApplicationId);
-    }
   }
 
   // Session tracking: complete previous session on change, start new one
@@ -429,6 +401,11 @@ bool Profiler::GetCurrentViewContext(RumViewContext& context) const {
   }
   context = _currentRumView;
   return true;
+}
+
+std::string Profiler::GetApplicationId() const {
+  std::shared_lock lock(_rumContextMutex);
+  return _rumApplicationId;
 }
 
 void Profiler::ConsumeViewRecords(std::vector<RumViewRecord>& records) {

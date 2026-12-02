@@ -252,14 +252,14 @@ dd-win-prof/
 │   ├── CMakeLists.txt              # Dependencies (spdlog, googletest via FetchContent)
 │   ├── dd-win-prof/                # Main profiler DLL
 │   ├── Runner/                     # Example app for testing the profiler
+│   ├── UIApp/                      # Win32 GUI app for testing UI hang detection
 │   ├── Tests/                      # Unit tests (Google Test)
-│   ├── ProfilerInjector/           # Utility to inject profiler into a target process
 │   └── reference/                  # Staging directory (POST_BUILD copies DLLs here)
 ├── obfuscation/                    # Symbol obfuscation tools (optional, requires DIA SDK)
 │   ├── ObfSymbols/                 # PDB symbol extractor/obfuscator
 │   ├── TestSymbols/                # Test executable for ObfSymbols
 │   └── TestSymbolsDll/             # Test DLL for ObfSymbols
-├── e2e-tests/                      # End-to-end Vulkan profiling tests
+├── e2e-tests/                      # End-to-end profiling and consumer tests
 └── scripts/
     └── generate-vs.ps1             # Generate and open VS solution from CMake
 ```
@@ -270,8 +270,8 @@ After building, the key artifacts are:
 |----------|----------|
 | `dd-win-prof.dll` / `.lib` / `.pdb` | `build\src\dd-win-prof\<Config>\` |
 | `Runner.exe` | `build\src\Runner\<Config>\` |
+| `UIApp.exe` | `build\src\UIApp\<Config>\` |
 | `Tests.exe` | `build\src\Tests\<Config>\` |
-| `ProfilerInjector.exe` | `build\src\ProfilerInjector\<Config>\` |
 | **All runtime DLLs together** | `src\reference\` (copied by POST_BUILD) |
 
 The `src\reference\` directory is the easiest way to get all the files needed at runtime — after a successful build it contains `dd-win-prof.dll`, `dd-win-prof.lib`, and `dd-win-prof.pdb`. It is only populated when dd-win-prof is built as the top-level project (or with `DD_WIN_PROF_DEVELOPMENT=ON` / `DD_WIN_PROF_BUILD_RUNNER=ON`). Projects that consume dd-win-prof via `FetchContent` or `add_subdirectory` should call `dd_win_prof_copy_runtime_deps(<target>)` instead.
@@ -308,7 +308,7 @@ See [`src/Runner/README.md`](src/Runner/README.md) for full CLI reference and ex
 
 ### Optional: Run Integration Tests
 
-Integration tests exercise the full profiling pipeline (Runner execution, pprof output, log validation). They require **Python 3.9+** with a few packages. The UI-hang test additionally requires **PowerShell 7.0+** (`pwsh`); Windows PowerShell 5.1 is not supported by that test.
+Integration tests exercise the full profiling pipeline (Runner execution, pprof output, log validation). They require **Python 3.9+** with a few packages.
 
 ```powershell
 # Install Python dependencies (one-time)

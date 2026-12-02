@@ -11,6 +11,13 @@
 
 namespace dd_win_prof {
 
+enum class StandaloneHttpSendResult {
+  Accepted,
+  Rejected,
+  TransportError,
+  PreSendFailed
+};
+
 struct StandaloneHttpExporterConfig {
   std::string endpoint;
   std::string apiKey;
@@ -33,8 +40,8 @@ struct StandaloneHttpProfile {
 class StandaloneHttpExporter {
  public:
   virtual ~StandaloneHttpExporter() = default;
-  virtual bool Send(const StandaloneHttpProfile& profile) = 0;
-  virtual void Cleanup(bool skipExporterCleanup) = 0;
+  virtual StandaloneHttpSendResult Send(const StandaloneHttpProfile& profile) = 0;
+  virtual void Cleanup(bool skipExporterCleanup) noexcept = 0;
 };
 
 // Creates a standalone HTTP exporter when DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
