@@ -1220,7 +1220,7 @@ TEST_F(ProfilingDataCallbackTests, SamplesWithLabelsSurviveStringClearBoundary) 
       )
   );
   auto threadInfo = std::make_shared<ThreadInfo>(::GetCurrentThreadId(), threadHandle);
-  const uint64_t frames[] = {0x1000, 0x2000};
+  uint64_t frames[] = {0x1000, 0x2000};
 
   // Record non-empty samples with thread, RUM, and UI-hang labels across the
   // 10-reset string-clear boundary (cycles 1..11).
