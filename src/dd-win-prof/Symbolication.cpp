@@ -6,6 +6,8 @@
 
 #include <DbgHelp.h>
 
+#include <limits>
+
 #include "Log.h"
 #include "pch.h"
 
@@ -43,11 +45,12 @@ std::optional<CachedSymbolInfo> Symbolication::SymbolicateAndIntern(uint64_t add
     return std::nullopt;
   }
 
-  // Buffer for symbol information
-  const size_t maxNameLength = 256;
-  char symbolBuffer[sizeof(SYMBOL_INFO) + maxNameLength] = {0};
-  PSYMBOL_INFO pSymbol = reinterpret_cast<PSYMBOL_INFO>(symbolBuffer);
-  pSymbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+  // Buffer for wide symbol information
+  constexpr size_t maxNameLength = 256;
+  alignas(SYMBOL_INFOW) unsigned char
+      symbolBuffer[sizeof(SYMBOL_INFOW) + maxNameLength * sizeof(wchar_t)] = {};
+  PSYMBOL_INFOW pSymbol = reinterpret_cast<PSYMBOL_INFOW>(symbolBuffer);
+  pSymbol->SizeOfStruct = sizeof(SYMBOL_INFOW);
   pSymbol->MaxNameLen = maxNameLength;
 
   CachedSymbolInfo result;
@@ -61,10 +64,10 @@ std::optional<CachedSymbolInfo> Symbolication::SymbolicateAndIntern(uint64_t add
   result.ModuleSize = 0;
 
   // Get module information first - this works even if symbol lookup fails
-  IMAGEHLP_MODULE64 moduleInfo = {0};
-  moduleInfo.SizeOfStruct = sizeof(IMAGEHLP_MODULE64);
+  IMAGEHLP_MODULEW64 moduleInfo = {};
+  moduleInfo.SizeOfStruct = sizeof(IMAGEHLP_MODULEW64);
 
-  if (SymGetModuleInfo64(GetCurrentProcess(), address, &moduleInfo)) {
+  if (SymGetModuleInfoW64(GetCurrentProcess(), address, &moduleInfo)) {
     // Get or create cached module information
     auto moduleInfoOpt = GetOrCreateModuleInfo(
         moduleInfo.BaseOfImage, moduleInfo.ImageSize, moduleInfo.ImageName
@@ -107,22 +110,25 @@ std::optional<CachedSymbolInfo> Symbolication::SymbolicateAndIntern(uint64_t add
   }
 
   DWORD64 displacement64 = 0;
-  if (SymFromAddr(GetCurrentProcess(), address, &displacement64, pSymbol)) {
-    result.FunctionName = Store(pSymbol->Name);
+  if (SymFromAddrW(GetCurrentProcess(), address, &displacement64, pSymbol)) {
+    result.FunctionName =
+        Store(WideToUtf8(std::wstring_view(pSymbol->Name, pSymbol->NameLen)));
     result.displacement = static_cast<uint64_t>(displacement64);
 
     // Try to get line information
-    IMAGEHLP_LINE64 line = {0};
-    line.SizeOfStruct = sizeof(IMAGEHLP_LINE64);
+    IMAGEHLP_LINEW64 line = {};
+    line.SizeOfStruct = sizeof(IMAGEHLP_LINEW64);
     DWORD displacement32 = 0;
 
-    if (SymGetLineFromAddr64(GetCurrentProcess(), address, &displacement32, &line)) {
-      result.FileName = Store(line.FileName);
+    if (SymGetLineFromAddrW64(GetCurrentProcess(), address, &displacement32, &line)) {
+      if (line.FileName != nullptr) {
+        result.FileName = Store(WideToUtf8(line.FileName));
+      }
       result.lineNumber = line.LineNumber;
       // Note: If file name interning fails, we still return the function symbol
     }
   } else {
-    // SymFromAddr failed - address not found, return unknown symbol
+    // SymFromAddrW failed - address not found, return unknown symbol
     // Note: module info was already populated above if available
     result.FunctionName = _emptyStringId;
   }
@@ -149,7 +155,7 @@ bool Symbolication::InitializeSymbolHandler() {
   SymSetOptions(options);
 
   // Initialize symbol handler - TRUE means auto-enumerate all loaded modules
-  if (!SymInitialize(GetCurrentProcess(), nullptr, TRUE)) {
+  if (!SymInitializeW(GetCurrentProcess(), nullptr, TRUE)) {
     return false;
   }
 
@@ -162,6 +168,35 @@ void Symbolication::ClearCaches() {
   _moduleCache.clear();
   // Release bucket and node high-water capacity after exceptional symbol churn.
   decltype(_strings)().swap(_strings);
+}
+
+std::string Symbolication::WideToUtf8(std::wstring_view value) {
+  if (value.empty() ||
+      value.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return {};
+  }
+  const int srcLen = static_cast<int>(value.size());
+  const int dstLen = ::WideCharToMultiByte(
+      CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), srcLen, nullptr, 0, nullptr, nullptr
+  );
+  if (dstLen <= 0) {
+    return {};
+  }
+  std::string out(static_cast<size_t>(dstLen), '\0');
+  const int written = ::WideCharToMultiByte(
+      CP_UTF8,
+      WC_ERR_INVALID_CHARS,
+      value.data(),
+      srcLen,
+      out.data(),
+      dstLen,
+      nullptr,
+      nullptr
+  );
+  if (written != dstLen) {
+    return {};
+  }
+  return out;
 }
 
 std::string_view Symbolication::Store(std::string_view value) {
@@ -272,7 +307,7 @@ std::optional<std::string> Symbolication::ExtractBuildIdFromPEHeader(
 }
 
 std::optional<CachedModuleInfo> Symbolication::GetOrCreateModuleInfo(
-    uint64_t baseAddress, uint32_t moduleSize, const char* imageName
+    uint64_t baseAddress, uint32_t moduleSize, const wchar_t* imageName
 ) {
   // Compute cache key
   auto cacheKey = std::make_pair(baseAddress, moduleSize);
@@ -289,25 +324,22 @@ std::optional<CachedModuleInfo> Symbolication::GetOrCreateModuleInfo(
   moduleInfo.ModuleSize = moduleSize;
 
   // Extract module name (just the filename without path from ImageName)
-  if (imageName != nullptr && imageName[0] != '\0') {
-    // Find the last occurrence of '\' or '/' to extract just the filename
-    const char* fileName = imageName;
-    const char* lastSlash = nullptr;
+  if (imageName != nullptr && imageName[0] != L'\0') {
+    const wchar_t* fileName = imageName;
+    const wchar_t* lastSlash = nullptr;
 
-    for (const char* p = imageName; *p != '\0'; ++p) {
-      if (*p == '\\' || *p == '/') {
+    for (const wchar_t* p = imageName; *p != L'\0'; ++p) {
+      if (*p == L'\\' || *p == L'/') {
         lastSlash = p;
       }
     }
 
-    // If we found a slash, the filename starts after it
     if (lastSlash != nullptr) {
       fileName = lastSlash + 1;
     }
 
-    // Only intern if we have a non-empty filename
-    if (fileName[0] != '\0') {
-      moduleInfo.ModuleName = Store(fileName);
+    if (fileName[0] != L'\0') {
+      moduleInfo.ModuleName = Store(WideToUtf8(fileName));
     }
   }
 
