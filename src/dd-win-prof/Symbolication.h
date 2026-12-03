@@ -78,6 +78,10 @@ class Symbolication {
   // Invalidates borrowed cached strings; caller must first discard symbol results.
   void ClearCaches();
 
+  // Converts a Windows UTF-16 string to strict UTF-8. Returns an empty string
+  // for empty input or invalid UTF-16 (e.g. unpaired surrogates).
+  static std::string WideToUtf8(std::wstring_view value);
+
  private:
   bool _isInitialized;
   bool _symbolizeFrames;
@@ -102,7 +106,7 @@ class Symbolication {
   void CleanupSymbolHandler();
   // Module information extraction
   std::optional<CachedModuleInfo> GetOrCreateModuleInfo(
-      uint64_t baseAddress, uint32_t moduleSize, const char* imageName
+      uint64_t baseAddress, uint32_t moduleSize, const wchar_t* imageName
   );
   std::optional<std::string> ExtractBuildIdFromPEHeader(uint64_t baseAddress);
   bool ExtractBuildIdFromPEHeaderRaw(

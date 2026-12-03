@@ -2,13 +2,13 @@
 // the Apache 2 License. This product includes software developed at Datadog
 // (https://www.datadoghq.com/). Copyright 2025 Datadog, Inc.
 
-#include "../dd-win-prof/Symbolication.h"
-#include "pch.h"
-
-// Include libdatadog headers for string storage
 #include <algorithm>
+#include <filesystem>
 #include <iomanip>
 #include <sstream>
+
+#include "../dd-win-prof/Symbolication.h"
+#include "pch.h"
 
 // Test functions defined outside of any class to avoid confusion
 void GlobalTestFunction() {
@@ -350,4 +350,63 @@ TEST_F(SymbolicationTest, TestStringStorageCaching) {
     std::cout << "[OK] String IDs are consistent across multiple symbolications"
               << std::endl;
   }
+}
+
+TEST_F(SymbolicationTest, WideToUtf8HandlesUnicodeAndRejectsUnpairedSurrogates) {
+  EXPECT_EQ(Symbolication::WideToUtf8(L""), "");
+  EXPECT_EQ(Symbolication::WideToUtf8(L"game.dll"), "game.dll");
+  // Accented Latin (U+00E9 = é -> UTF-8 C3 A9) and CJK (U+65E5 = 日 -> UTF-8 E6 97 A5).
+  EXPECT_EQ(
+      Symbolication::WideToUtf8(L"C:\\Users\\J\u00e9r\u00f4me\\\u65e5.dll"),
+      "C:\\Users\\J\xc3\xa9r\xc3\xb4me\\\xe6\x97\xa5.dll"
+  );
+  // Valid surrogate pair (U+1F600 = 😀 -> UTF-8 F0 9F 98 80).
+  const wchar_t emoji[] = {0xD83D, 0xDE00, 0};
+  EXPECT_EQ(Symbolication::WideToUtf8(emoji), "\xf0\x9f\x98\x80");
+  // Unpaired high surrogate must fail rather than emit invalid UTF-8.
+  const wchar_t invalid[] = {L'a', 0xD800, L'b', 0};
+  EXPECT_EQ(Symbolication::WideToUtf8(invalid), "");
+}
+
+TEST_F(SymbolicationTest, NonAsciiModulePathProducesUtf8ModuleName) {
+  wchar_t systemDir[MAX_PATH] = {};
+  ASSERT_GT(::GetSystemDirectoryW(systemDir, MAX_PATH), 0u);
+  const auto srcDll = std::filesystem::path(systemDir) / L"version.dll";
+  ASSERT_TRUE(std::filesystem::exists(srcDll));
+
+  const auto tempDir =
+      std::filesystem::temp_directory_path() /
+      (L"dd-win-prof-unicode-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+       std::to_wstring(std::chrono::steady_clock::now().time_since_epoch().count()));
+  struct TempDirGuard {
+    std::filesystem::path dir;
+    ~TempDirGuard() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } dirGuard{tempDir};
+
+  ASSERT_TRUE(std::filesystem::create_directories(tempDir));
+  // Use a module filename containing non-ASCII Unicode (é = U+00E9).
+  const auto dstDll = tempDir / L"caf\u00e9_mod.dll";
+  std::filesystem::copy_file(srcDll, dstDll);
+
+  HMODULE mod = ::LoadLibraryW(dstDll.c_str());
+  ASSERT_NE(mod, nullptr);
+  struct ModuleGuard {
+    HMODULE h;
+    ~ModuleGuard() {
+      if (h) ::FreeLibrary(h);
+    }
+  } modGuard{mod};
+
+  FARPROC proc = ::GetProcAddress(mod, "GetFileVersionInfoSizeW");
+  ASSERT_NE(proc, nullptr);
+
+  Symbolication symbolication;
+  ASSERT_TRUE(symbolication.Initialize(false));
+  auto info = symbolication.SymbolicateAndIntern(reinterpret_cast<uint64_t>(proc));
+  ASSERT_TRUE(info.has_value());
+  EXPECT_TRUE(info->isValid);
+  EXPECT_EQ(info->ModuleName, "caf\xc3\xa9_mod.dll");
 }
