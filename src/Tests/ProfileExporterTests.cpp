@@ -4,12 +4,14 @@
 
 #include <Windows.h>
 #include <gtest/gtest.h>
+#include <winsock2.h>
 
 #include <atomic>
 #include <filesystem>
 #include <memory>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -17,7 +19,6 @@
 
 #include "../dd-win-prof/Configuration.h"
 #include "../dd-win-prof/ISamplesProvider.h"
-#include "../dd-win-prof/LibDatadogHelper.h"
 #include "../dd-win-prof/ProfileExporter.h"
 #include "../dd-win-prof/Profiler.h"
 #include "../dd-win-prof/Sample.h"
@@ -26,6 +27,7 @@
 #include "../dd-win-prof/TagsHelper.h"
 #include "../dd-win-prof/ThreadInfo.h"
 #include "LocalHttpServer.h"
+#include "ProfileTestOutput.h"
 #include "pch.h"
 
 class ProfileExporterExportTests : public ::testing::Test {
@@ -335,10 +337,10 @@ TEST_F(ProfileExporterExportTests, ExporterWithDebugOutputDir) {
   }
 }
 
-TEST_F(ProfileExporterExportTests, ExporterInitializesWithDefaultsAndExportEnabled) {
-  // Validates the full InitializeExporter / BuildExportUrl / tag preparation path.
-  // Agent mode with localhost:8126 -- the exporter object is created without
-  // connecting.
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+TEST_F(ProfileExporterExportTests, StandaloneExportInitializesWithoutConnecting) {
+  // Initialization creates the libdatadog exporter without opening a network
+  // connection.
   auto agentConfig = std::make_unique<Configuration>();
   agentConfig->ResetToDefaults();
   agentConfig->SetExportEnabled(true);
@@ -349,16 +351,28 @@ TEST_F(ProfileExporterExportTests, ExporterInitializesWithDefaultsAndExportEnabl
   Sample::SetValuesCount(types.size());
 
   auto exp = std::make_unique<ProfileExporter>(agentConfig.get(), types);
-  ASSERT_TRUE(exp->Initialize());
+  EXPECT_TRUE(exp->Initialize());
   EXPECT_TRUE(exp->IsInitialized());
 
   // Explicit cleanup before destruction to avoid potential deadlocks
   exp->Cleanup();
 }
+#else
+TEST_F(ProfileExporterExportTests, StandaloneHttpExporterDisabledInSdkBuild) {
+  auto agentConfig = std::make_unique<Configuration>();
+  agentConfig->ResetToDefaults();
+  agentConfig->SetExportEnabled(true);
 
-// BuildRumTags is the tag-construction step extracted out of PrepareAdditionalTags
-// for testability (ddog_Tag is opaque, so we can't read entries back out of the
-// resulting ddog_Vec_Tag and have to pin the contract upstream of the push).
+  std::vector<SampleValueType> types = {
+      {"cpu-time", "nanoseconds"}, {"cpu-samples", "count"}
+  };
+  Sample::SetValuesCount(types.size());
+
+  auto exp = std::make_unique<ProfileExporter>(agentConfig.get(), types);
+  EXPECT_FALSE(exp->Initialize());
+  EXPECT_FALSE(exp->IsInitialized());
+}
+#endif
 
 TEST(ProfileExporterBuildRumTags, NoApplicationIdNoSessionsNoViewsProducesEmptyList) {
   auto tags = ProfileExporter::BuildRumTags("", {}, {});
@@ -445,24 +459,23 @@ TEST(ProfileExporterBuildRumTags, AllSessionAndViewIdsAreEmittedWithoutACap) {
   }
 }
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 TEST(ProfileExporterEndpointTests, AgentlessCopiesEndpointInputs) {
-  ddog_prof_ProfileExporter_Result created;
+  std::unique_ptr<dd_win_prof::StandaloneHttpExporter> created;
   {
-    const std::string site = "example.invalid";
-    const std::string key = "local-test-key";
-    auto endpoint = ddog_prof_Endpoint_agentless(
-        {site.data(), site.size()}, {key.data(), key.size()}, 10000, false
-    );
-    created = ddog_prof_Exporter_new(
-        {"endpoint-test", 13}, {"1", 1}, {"windows", 7}, nullptr, endpoint
-    );
+    dd_win_prof::StandaloneHttpExporterConfig config{};
+    config.endpoint = "example.invalid";
+    config.apiKey = "local-test-key";
+    config.libraryName = "endpoint-test";
+    config.libraryVersion = "1";
+    config.family = "windows";
+    config.timeoutMs = 10000;
+    config.agentless = true;
+    config.stableTags = {{"language", "native"}};
+    created = dd_win_prof::CreateStandaloneHttpExporter(config);
   }
-  ASSERT_EQ(created.tag, DDOG_PROF_PROFILE_EXPORTER_RESULT_OK_HANDLE_PROFILE_EXPORTER);
-  auto runtime = ddog_prof_Exporter_init_runtime(&created.ok);
-  EXPECT_EQ(runtime.tag, DDOG_VOID_RESULT_OK);
-  if (runtime.tag == DDOG_VOID_RESULT_ERR) ddog_Error_drop(&runtime.err);
-  ddog_prof_Exporter_drop(&created.ok);
-  EXPECT_EQ(created.ok.inner, nullptr);
+  ASSERT_NE(created, nullptr);
+  created->Cleanup(false);
 }
 
 namespace {
@@ -587,14 +600,21 @@ TEST_F(ProfileExporterExportTests, HttpEmitsAllRumTagsWithoutACapOrStaleIds) {
   const auto requests = server.Requests();
   ASSERT_EQ(requests.size(), 2u);
   const auto& body = requests[0].body;
+  constexpr std::string_view tagField = "\"tags_profiler\":\"";
+  const auto fieldStart = body.find(tagField);
+  ASSERT_NE(fieldStart, std::string::npos);
+  const auto valuesStart = fieldStart + tagField.size();
+  const auto valuesEnd = body.find('"', valuesStart);
+  ASSERT_NE(valuesEnd, std::string::npos);
+  const auto tags = "," + body.substr(valuesStart, valuesEnd - valuesStart) + ",";
   for (size_t i = 0; i < 32; ++i) {
     SCOPED_TRACE(i);
     EXPECT_NE(
-        body.find("rum.session_id:session-" + std::to_string(i) + ","),
+        tags.find(",rum.session_id:session-" + std::to_string(i) + ","),
         std::string::npos
     );
     EXPECT_NE(
-        body.find("rum.view_id:view-" + std::to_string(i) + ","), std::string::npos
+        tags.find(",rum.view_id:view-" + std::to_string(i) + ","), std::string::npos
     );
   }
   EXPECT_EQ(body.find("rum.session_id:,"), std::string::npos);
@@ -710,6 +730,140 @@ TEST_F(ProfileExporterExportTests, HttpTimeoutIsBoundedAndRecoverableTransportEr
   EXPECT_EQ(server.Requests().size(), 2u);
 }
 
+TEST_F(ProfileExporterExportTests, HttpFailureStillResetsAndAllowsNextExport) {
+  WSADATA data{};
+  ASSERT_EQ(WSAStartup(MAKEWORD(2, 2), &data), 0);
+  struct WinsockCleanup {
+    ~WinsockCleanup() { WSACleanup(); }
+  } winsock;
+  SOCKET socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  ASSERT_NE(socket, INVALID_SOCKET);
+  struct SocketCleanup {
+    SOCKET s;
+    ~SocketCleanup() { closesocket(s); }
+  } close{socket};
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(bind(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+  int size = sizeof(address);
+  ASSERT_EQ(getsockname(socket, reinterpret_cast<sockaddr*>(&address), &size), 0);
+  const char* variable = "DD_TRACE_AGENT_URL";
+  DWORD length = GetEnvironmentVariableA(variable, nullptr, 0);
+  std::string previous(length, '\0');
+  if (length) ASSERT_NE(GetEnvironmentVariableA(variable, previous.data(), length), 0u);
+  struct RestoreEnvironment {
+    const char* name;
+    const std::string& value;
+    ~RestoreEnvironment() {
+      SetEnvironmentVariableA(name, value.empty() ? nullptr : value.c_str());
+    }
+  } restore{variable, previous};
+  auto endpoint = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+  ASSERT_TRUE(SetEnvironmentVariableA(variable, endpoint.c_str()));
+  Configuration httpConfig;
+  httpConfig.SetApiKey("");
+  httpConfig.SetExportEnabled(true);
+  int resetCalls = 0;
+  // The encoding API has C function pointers, so track resets on this test thread.
+  static thread_local int* resets;
+  resets = &resetCalls;
+  dd_win_prof::ProfileEncodingApi api;
+  api.reset = [](ddc_profile* p) {
+    ++*resets;
+    return ddc_profile_reset(p);
+  };
+  ProfileExporter http(&httpConfig, sampleTypes, nullptr, nullptr, nullptr, api);
+  ASSERT_TRUE(http.Initialize());
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(http.Add(CreateTestSample()));
+    EXPECT_FALSE(http.Export());
+    EXPECT_EQ(resetCalls, i + 1);
+  }
+  ASSERT_TRUE(http.Add(CreateTestSample()));
+  EXPECT_EQ(http.ExportFinal(), FinalExportStatus::NetworkFailed);
+  http.Cleanup();
+  resets = nullptr;
+}
+
+TEST_F(ProfileExporterExportTests, HttpCustomDefinitionsSurviveReset) {
+  debugOutputDirectory =
+      std::filesystem::temp_directory_path() /
+      ("dd-win-prof-http-raw-" + std::to_string(::GetCurrentProcessId()) + "-" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directory(debugOutputDirectory));
+
+  LocalHttpServer server;
+  auto httpConfig = HttpConfiguration(server);
+  const std::vector<SampleValueType> definitions{
+      {std::string("wait\0time", 9), std::string("nano\0seconds", 12)},
+      {"cpu-time", "count"}
+  };
+  ProfileExporter exp(&httpConfig, definitions);
+  exp.SetDebugPprofPrefix((debugOutputDirectory / "profile_").string());
+  exp.SetDebugPprofFileWritingEnabled(true);
+  ASSERT_TRUE(exp.Initialize());
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  ASSERT_TRUE(exp.Export());
+  ASSERT_TRUE(exp.Add(CreateTestSample()));
+  ASSERT_EQ(exp.ExportFinal(), FinalExportStatus::Delivered);
+  exp.Cleanup();
+  ASSERT_TRUE(server.Error().empty()) << server.Error();
+  const auto requests = server.Requests();
+  ASSERT_EQ(requests.size(), 2u);
+  for (size_t i = 0; i < requests.size(); ++i) {
+    EXPECT_EQ(Tag(requests[i].body, "profile_seq"), std::to_string(i));
+    EXPECT_NE(requests[i].body.find("service:exporter-test"), std::string::npos);
+
+    // Verify libdatadog sends the exact libdd-c Zstd bytes without re-encoding.
+    const std::string suffix = "_" + std::to_string(i) + ".zstd.pprof";
+    std::filesystem::path debugFile;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(debugOutputDirectory)) {
+      if (entry.path().filename().string().ends_with(suffix)) {
+        debugFile = entry.path();
+        break;
+      }
+    }
+    ASSERT_FALSE(debugFile.empty()) << "Missing debug profile for export " << i;
+    std::ifstream in(debugFile, std::ios::binary);
+    const std::string diskBytes(
+        (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()
+    );
+    const std::string httpBytes = ExtractHttpTestProfile(requests[i].body);
+    EXPECT_EQ(httpBytes, diskBytes);
+
+    WriteHttpTestProfile(
+        "http-custom-" + std::to_string(i + 1) + ".pprof", requests[i].body
+    );
+  }
+}
+#endif  // DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+
+TEST_F(ProfileExporterExportTests, OptionalInvalidUtf8LabelPreservesSample) {
+  std::vector<uint8_t> delivered;
+  auto callback = [](const ProfilingData* data, void* userData) {
+    if (data && data->result == 0 && data->pprof_bytes && data->pprof_size > 0) {
+      auto& out = *static_cast<std::vector<uint8_t>*>(userData);
+      out.assign(data->pprof_bytes, data->pprof_bytes + data->pprof_size);
+    }
+  };
+  ProfileExporter exp(config.get(), sampleTypes, nullptr, callback, &delivered);
+  ASSERT_TRUE(exp.Initialize());
+  auto sample = CreateTestSample();
+  // Valid view_id with invalid UTF-8 view_name: optional label must be omitted
+  // rather than discarding the entire sample.
+  sample->SetRumViewContext({"valid-view-id", std::string("\xff\xfe", 2)});
+  EXPECT_TRUE(exp.Add(sample));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::Delivered);
+  exp.Cleanup();
+  ASSERT_GT(delivered.size(), 4u);
+  EXPECT_EQ(
+      std::vector<uint8_t>(delivered.begin(), delivered.begin() + 4),
+      (std::vector<uint8_t>{0x28, 0xb5, 0x2f, 0xfd})
+  );
+}
+
 // ===========================================================================
 // Failure-safe initialization and exactly-once final delivery
 // ===========================================================================
@@ -718,31 +872,19 @@ namespace {
 int serializeFailures = 0;
 int serializeCalls = 0;
 
-ddog_Error MakeNativeError() {
-  // The FFI has no error constructor; tag validation produces a Rust-owned error.
-  auto tags = ddog_Vec_Tag_new();
-  auto result = ddog_Vec_Tag_push(
-      &tags, dd_win_prof::to_CharSlice(""), dd_win_prof::to_CharSlice("")
-  );
-  ddog_Vec_Tag_drop(tags);
-  if (result.tag != DDOG_VEC_TAG_PUSH_RESULT_ERR) {
-    throw std::runtime_error("Empty tag unexpectedly accepted");
-  }
-  return result.err;
-}
-
-ddog_prof_Profile_SerializeResult SerializeWithFailure(
-    ddog_prof_Profile* profile, const ddog_Timespec* start, const ddog_Timespec* end
+ddc_profile_status SerializeWithFailure(
+    ddc_profile* profile,
+    int64_t startNs,
+    int64_t endNs,
+    ddc_profile_sink sink,
+    void* context
 ) {
   ++serializeCalls;
   if (serializeFailures > 0) {
     --serializeFailures;
-    ddog_prof_Profile_SerializeResult result{};
-    result.tag = DDOG_PROF_PROFILE_SERIALIZE_RESULT_ERR;
-    result.err = MakeNativeError();
-    return result;
+    return DDC_PROFILE_COMPRESSION;
   }
-  return ddog_prof_Profile_serialize(profile, start, end);
+  return ddc_profile_serialize(profile, startNs, endNs, sink, context);
 }
 
 dd_win_prof::ProfileEncodingApi FailingSerializeApi(int failures) {
@@ -753,8 +895,8 @@ dd_win_prof::ProfileEncodingApi FailingSerializeApi(int failures) {
   return api;
 }
 
-ddog_prof_Profile_SerializeResult SerializeThrows(
-    ddog_prof_Profile*, const ddog_Timespec*, const ddog_Timespec*
+ddc_profile_status SerializeThrows(
+    ddc_profile*, int64_t, int64_t, ddc_profile_sink, void*
 ) {
   ++serializeCalls;
   throw std::runtime_error("serialize failure");
@@ -793,6 +935,7 @@ class BufferedRumRecords : public IRumRecordProvider {
   std::string GetCurrentSessionId() const override { return {}; }
 };
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 Configuration HttpConfigurationWithUrl(const std::string& url) {
   ScopedEnvironment agent("DD_TRACE_AGENT_URL", url);
   ScopedEnvironment pipe("DD_TRACE_PIPE_NAME", "");
@@ -802,6 +945,7 @@ Configuration HttpConfigurationWithUrl(const std::string& url) {
   config.SetProfilesOutputDirectory({});
   return config;
 }
+#endif
 
 void ExpectRejectsUse(ProfileExporter& exporter) {
   EXPECT_FALSE(exporter.Add(CreateTestSample()));
@@ -810,15 +954,16 @@ void ExpectRejectsUse(ProfileExporter& exporter) {
 }  // namespace
 
 TEST_F(ProfileExporterExportTests, FailedInitializationIsNotUsableAndIsSafeToDestroy) {
-  // libdatadog supports at most five custom sample types, so the aggregator fails
-  // after the string storage and symbolication were created.
-  std::vector<SampleValueType> tooManyCustomTypes = {
-      {"a", "x"}, {"b", "x"}, {"c", "x"}, {"d", "x"}, {"e", "x"}, {"f", "x"}
+  // Invalid UTF-8 in a sample type definition makes the aggregator fail after
+  // symbolication was created. Keep two sample types so CreateTestSample()
+  // can populate both slots without throwing on index bounds.
+  std::vector<SampleValueType> invalidTypes = {
+      {std::string(1, '\xff'), "nanoseconds"}, {"cpu-samples", "count"}
   };
-  Sample::SetValuesCount(tooManyCustomTypes.size());
+  Sample::SetValuesCount(invalidTypes.size());
   FinalCallbackState state;
   auto exp = std::make_unique<ProfileExporter>(
-      config.get(), tooManyCustomTypes, nullptr, RecordFinalCallback, &state
+      config.get(), invalidTypes, nullptr, RecordFinalCallback, &state
   );
   for (int attempt = 0; attempt < 2; ++attempt) {
     SCOPED_TRACE(attempt);
@@ -832,9 +977,10 @@ TEST_F(ProfileExporterExportTests, FailedInitializationIsNotUsableAndIsSafeToDes
   EXPECT_EQ(state.calls, 0);
 }
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 TEST_F(ProfileExporterExportTests, FailedExporterCreationCanBeRetried) {
   LocalHttpServer server;
-  // An unparsable agent URL makes the last initialization step fail.
+  // An unparsable agent URL makes exporter creation fail.
   auto httpConfig = HttpConfigurationWithUrl("http://invalid host:1");
   ProfileExporter exp(&httpConfig, sampleTypes);
   ASSERT_FALSE(exp.Initialize());
@@ -858,6 +1004,7 @@ TEST_F(ProfileExporterExportTests, FailedExporterCreationCanBeRetried) {
   EXPECT_EQ(Tag(requests[0].body, "profile_seq"), "0");
   EXPECT_EQ(Tag(requests[1].body, "profile_seq"), "1");
 }
+#endif
 
 TEST_F(ProfileExporterExportTests, FinalCallbackFailureIsReportedOnceAndSealsExporter) {
   FinalCallbackState state;
@@ -928,6 +1075,7 @@ TEST_F(ProfileExporterExportTests, FinalInternalErrorNotifiesCallbackOnce) {
   EXPECT_TRUE(state.isLast.front());
 }
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 TEST_F(ProfileExporterExportTests, FinalNetworkFailureIsReportedOnceAndNotRetried) {
   // 403 is a rejected response; 0 is a transport error.
   for (const auto status : {403, 0}) {
@@ -947,6 +1095,7 @@ TEST_F(ProfileExporterExportTests, FinalNetworkFailureIsReportedOnceAndNotRetrie
     EXPECT_EQ(server.Requests().size(), 1u);
   }
 }
+#endif
 
 TEST_F(ProfileExporterExportTests, FinalLocalWriteFailureIsReported) {
   const auto missing =
@@ -980,6 +1129,7 @@ TEST_F(ProfileExporterExportTests, FinalExportWithoutSinkIsNotExported) {
   EXPECT_EQ(exporter->ExportFinal(), FinalExportStatus::AlreadyFinalized);
 }
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 TEST_F(ProfileExporterExportTests, FinalNetworkAndLocalFailureReportsNetwork) {
   const auto missing =
       fs::temp_directory_path() /
@@ -1017,6 +1167,7 @@ TEST_F(ProfileExporterExportTests, PreSendFailureIsReportedAsBuildFailure) {
   EXPECT_TRUE(server.Error().empty()) << server.Error();
   EXPECT_TRUE(server.Requests().empty());
 }
+#endif
 
 TEST_F(ProfileExporterExportTests, InitializeRejectedAfterCleanup) {
   ASSERT_TRUE(exporter->Initialize());
@@ -1028,8 +1179,6 @@ TEST_F(ProfileExporterExportTests, InitializeRejectedAfterCleanup) {
 }
 
 TEST_F(ProfileExporterExportTests, CleanupAndDestructionNeverSendTheFinalProfile) {
-  LocalHttpServer server;
-  auto httpConfig = HttpConfiguration(server);
   FinalCallbackState state;
   {
     ProfileExporter callback(
@@ -1040,17 +1189,22 @@ TEST_F(ProfileExporterExportTests, CleanupAndDestructionNeverSendTheFinalProfile
     callback.Cleanup();
     EXPECT_EQ(callback.ExportFinal(), FinalExportStatus::NotInitialized);
   }
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+  LocalHttpServer server;
+  auto httpConfig = HttpConfiguration(server);
   {
     // Destroyed without Cleanup or a final export.
     ProfileExporter http(&httpConfig, sampleTypes);
     ASSERT_TRUE(http.Initialize());
     ASSERT_TRUE(http.Add(CreateTestSample()));
   }
+  EXPECT_TRUE(server.Requests().empty());
+#endif
   static_assert(std::is_nothrow_destructible_v<ProfileExporter>);
   EXPECT_EQ(state.calls, 0);
-  EXPECT_TRUE(server.Requests().empty());
 }
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 TEST_F(ProfileExporterExportTests, FailedFinalDeliveryDoesNotLeakIntoNextSession) {
   BufferedRumRecords records;
   // A failed build must still consume the session's RUM records; a failed send
@@ -1098,6 +1252,7 @@ TEST_F(ProfileExporterExportTests, FailedFinalDeliveryDoesNotLeakIntoNextSession
     EXPECT_EQ(requests[0].body.find("stale-"), std::string::npos);
   }
 }
+#endif
 
 namespace {
 class OneSampleProvider : public ISamplesProvider {
@@ -1146,6 +1301,7 @@ TEST_F(ProfileExporterExportTests, SamplesCollectorStopSkipsFinalExportOnShutdow
   EXPECT_EQ(state.calls, 0);
 }
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 // ===========================================================================
 // Process-scoped RUM state read by successive exporters
 // ===========================================================================
@@ -1297,3 +1453,4 @@ TEST_F(RumContextTests, CallbackRunDiscardsRecordsAndLaterHttpRunSendsOnlyNewOne
   );
   EXPECT_EQ(requests[0].body.find("view-callback"), std::string::npos);
 }
+#endif  // DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER

@@ -23,17 +23,26 @@ inline void WriteTestProfile(const std::string& name, std::span<const uint8_t> b
   ASSERT_TRUE(output.good());
 }
 
-inline void WriteHttpTestProfile(const std::string& name, const std::string& body) {
+inline std::string ExtractHttpTestProfile(const std::string& body) {
   const auto lineEnd = body.find("\r\n");
-  ASSERT_NE(lineEnd, std::string::npos);
+  EXPECT_NE(lineEnd, std::string::npos);
   const auto part = body.find("filename=\"profile.pprof\"");
-  ASSERT_NE(part, std::string::npos);
+  EXPECT_NE(part, std::string::npos);
+  if (lineEnd == std::string::npos || part == std::string::npos) return {};
   const auto headersEnd = body.find("\r\n\r\n", part);
-  ASSERT_NE(headersEnd, std::string::npos);
+  EXPECT_NE(headersEnd, std::string::npos);
+  if (headersEnd == std::string::npos) return {};
   const auto start = headersEnd + 4;
   const auto end = body.find("\r\n" + body.substr(0, lineEnd), start);
-  ASSERT_NE(end, std::string::npos);
+  EXPECT_NE(end, std::string::npos);
+  if (end == std::string::npos) return {};
+  return body.substr(start, end - start);
+}
+
+inline void WriteHttpTestProfile(const std::string& name, const std::string& body) {
+  const auto payload = ExtractHttpTestProfile(body);
+  ASSERT_FALSE(payload.empty());
   WriteTestProfile(
-      name, {reinterpret_cast<const uint8_t*>(body.data() + start), end - start}
+      name, {reinterpret_cast<const uint8_t*>(payload.data()), payload.size()}
   );
 }

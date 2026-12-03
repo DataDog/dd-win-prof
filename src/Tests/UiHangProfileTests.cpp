@@ -218,6 +218,7 @@ TEST_F(UiHangProfileTest, PartialEndpointsAcrossFlushesDoNotInventDurations) {
   }
 }
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 TEST_F(UiHangProfileTest, HttpKeepsWaitAndHangCustomSlotsAcrossTwoFlushes) {
   LocalHttpServer server;
   ScopedEnvironment agent("DD_TRACE_AGENT_URL", server.Url());
@@ -251,4 +252,5 @@ TEST_F(UiHangProfileTest, HttpKeepsWaitAndHangCustomSlotsAcrossTwoFlushes) {
     WriteHttpTestProfile("http-" + std::to_string(i + 1) + ".pprof", requests[i].body);
   }
 }
+#endif  // DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 }  // namespace
