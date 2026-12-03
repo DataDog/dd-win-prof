@@ -1,6 +1,7 @@
 // Copyright 2026 Datadog, Inc. SPDX-License-Identifier: Apache-2.0
 #include "ProfileExporter.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdio>
@@ -267,7 +268,8 @@ bool ProfileExporter::InitializeHttpExporter() {
   std::string description, driverVersion, date, name, chip;
   uint64_t ram = 0;
   int device = 0;
-  while (GetGpuFromRegistry(device, description, driverVersion, date, name, chip, ram)
+  while (
+      GetGpuFromRegistry(device, description, driverVersion, date, name, chip, ram)
   ) {
     const auto index = std::to_string(device++);
     if (description.empty() && name.empty()) continue;
@@ -477,8 +479,9 @@ bool ProfileExporter::Export() {
   }
 
   const auto end = std::chrono::system_clock::now();
-  const auto status =
-      ExportCurrentProfile(false, ToUnixTimeMs(_profileStartTime), ToUnixTimeMs(end));
+  const int64_t startMs = ToUnixTimeMs(_profileStartTime);
+  const int64_t endMs = std::max(startMs, ToUnixTimeMs(end));
+  const auto status = ExportCurrentProfile(false, startMs, endMs);
   // Reset even after failed delivery so the next export can recover.
   const bool prepared = FinishExport(end, false);
   return IsExportSuccessful(status) && prepared;
@@ -499,9 +502,9 @@ FinalExportStatus ProfileExporter::ExportFinal() noexcept {
   FinalProgress progress;
   try {
     const auto end = std::chrono::system_clock::now();
-    status = ExportCurrentProfile(
-        true, ToUnixTimeMs(_profileStartTime), ToUnixTimeMs(end), &progress
-    );
+    const int64_t startMs = ToUnixTimeMs(_profileStartTime);
+    const int64_t endMs = std::max(startMs, ToUnixTimeMs(end));
+    status = ExportCurrentProfile(true, startMs, endMs, &progress);
   } catch (...) {
     LogFinalExportException();
     if (progress.delivered) {

@@ -36,7 +36,8 @@ class ProfileExporterExportTests : public ::testing::Test {
     previousValuesCount = Sample::ValuesCount;
     // Create configuration and disable export for tests
     config = std::make_unique<Configuration>();
-    config->SetExportEnabled(false
+    config->SetExportEnabled(
+        false
     );  // Disable export to prevent hanging on network calls
 
     // Create sample value type definitions
@@ -830,7 +831,7 @@ ddc_profile_status SerializeWithFailure(
   ++serializeCalls;
   if (serializeFailures > 0) {
     --serializeFailures;
-    return DDC_PROFILE_INTERNAL;
+    return DDC_PROFILE_COMPRESSION;
   }
   return ddc_profile_serialize(profile, startNs, endNs, sink, context);
 }
@@ -843,8 +844,9 @@ dd_win_prof::ProfileEncodingApi FailingSerializeApi(int failures) {
   return api;
 }
 
-ddc_profile_status
-SerializeThrows(ddc_profile*, int64_t, int64_t, ddc_profile_sink, void*) {
+ddc_profile_status SerializeThrows(
+    ddc_profile*, int64_t, int64_t, ddc_profile_sink, void*
+) {
   ++serializeCalls;
   throw std::runtime_error("serialize failure");
 }

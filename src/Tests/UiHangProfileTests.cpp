@@ -183,8 +183,9 @@ TEST_F(UiHangProfileTest, CallbackKeepsWaitAndHangCustomSlotsAcrossTwoFlushes) {
     EXPECT_EQ(profiles[i].isLast, i == 1);
     ASSERT_GE(profiles[i].pprof.size(), 4u);
     EXPECT_EQ(
-        (std::vector<uint8_t>(profiles[i].pprof.begin(), profiles[i].pprof.begin() + 4)
-        ),
+        (std::vector<uint8_t>(
+            profiles[i].pprof.begin(), profiles[i].pprof.begin() + 4
+        )),
         (std::vector<uint8_t>{0x28, 0xb5, 0x2f, 0xfd})
     );
     EXPECT_LE(profiles[i].startUnixTimeMs, profiles[i].endUnixTimeMs);

@@ -4,11 +4,16 @@
 
 #pragma once
 
-#include <ddc/profiling.h>
+#include <chrono>
+#include <cstddef>
 
 namespace dd_win_prof {
-// Capture and serialization share libdd-c's optimized stack-depth limit.
-inline constexpr size_t kMaxStackDepth{DDC_PROFILE_MAX_STACK_DEPTH};
+using namespace std::chrono_literals;
+
+// Matches libdd-c's DDC_PROFILE_MAX_STACK_DEPTH (verified by static_assert in
+// PprofAggregator.cpp). Kept decoupled from <ddc/profiling.h> so internal headers
+// shared with UIApp do not pull in libdd-c includes.
+inline constexpr size_t kMaxStackDepth{256};
 
 // name of the registered Windows message used to detect a UI hang
 inline constexpr const wchar_t* kHangProbeMessageName = L"DD_HANG_PROBE_MSG";

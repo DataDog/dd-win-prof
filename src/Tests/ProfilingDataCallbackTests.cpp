@@ -112,9 +112,9 @@ void DD_WIN_PROF_CALL CaptureCallback(const ProfilingData* data, void* userData)
       data->end_unix_time_ms,
       data->is_last != 0,
       std::all_of(
-          std::begin(data->reserved),
-          std::end(data->reserved),
-          [](uint8_t byte) { return byte == 0; }
+          std::begin(data->reserved), std::end(data->reserved), [](uint8_t byte) {
+            return byte == 0;
+          }
       )
   };
   if (data->pprof_size != 0) {
@@ -343,6 +343,7 @@ TEST_F(ProfilingDataCallbackTests, RegisterAndUnregisterCallback) {
   EXPECT_EQ(profiler->GetDeliveryMode(), ProfileDeliveryMode::Http);
 }
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 TEST_F(ProfilingDataCallbackTests, StartAndStopWithoutSetupUsesEnvVarConfiguration) {
   LocalHttpServer server;
   ScopedEnvironment agentUrl(EnvironmentVariables::AgentUrl, server.Url());
@@ -361,6 +362,7 @@ TEST_F(ProfilingDataCallbackTests, StartAndStopWithoutSetupUsesEnvVarConfigurati
   EXPECT_EQ(server.Error(), "");
   EXPECT_EQ(server.Requests().size(), 1u);
 }
+#endif  // DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 
 TEST_F(ProfilingDataCallbackTests, NullCallbackWithContextPreservesRegistration) {
   int calls = 0;
@@ -501,8 +503,9 @@ TEST_F(ProfilingDataCallbackTests, NoHttpSettingsNeededWithNoEnvVars) {
       Profiler::GetConfiguration()->GetUploadInterval(), std::chrono::seconds(17)
   );
   EXPECT_EQ(profiler->GetDeliveryMode(), ProfileDeliveryMode::Callback);
-  EXPECT_FALSE(Profiler::GetConfiguration()->IsExportEnabled(profiler->GetDeliveryMode()
-  ));
+  EXPECT_FALSE(
+      Profiler::GetConfiguration()->IsExportEnabled(profiler->GetDeliveryMode())
+  );
   EXPECT_TRUE(Profiler::GetConfiguration()->GetApiKey().empty());
 }
 
@@ -1124,15 +1127,17 @@ TEST(ProfilingDataExportTests, ResetErrorIsDeliveredAndNextExportRecovers) {
 
   Sample::SetValuesCount(types.size());
   HANDLE thread = nullptr;
-  ASSERT_TRUE(::DuplicateHandle(
-      ::GetCurrentProcess(),
-      ::GetCurrentThread(),
-      ::GetCurrentProcess(),
-      &thread,
-      0,
-      FALSE,
-      DUPLICATE_SAME_ACCESS
-  ));
+  ASSERT_TRUE(
+      ::DuplicateHandle(
+          ::GetCurrentProcess(),
+          ::GetCurrentThread(),
+          ::GetCurrentProcess(),
+          &thread,
+          0,
+          FALSE,
+          DUPLICATE_SAME_ACCESS
+      )
+  );
   auto threadInfo = std::make_shared<ThreadInfo>(::GetCurrentThreadId(), thread);
   uint64_t frames[] = {reinterpret_cast<uint64_t>(&ResetWithFailure)};
   auto sample = std::make_shared<Sample>(

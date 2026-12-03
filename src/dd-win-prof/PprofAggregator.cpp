@@ -4,7 +4,9 @@
 #include <limits>
 
 #include "Log.h"
+#include "ProfilingConstants.h"
 namespace dd_win_prof {
+static_assert(kMaxStackDepth == DDC_PROFILE_MAX_STACK_DEPTH);
 PprofAggregator::PprofAggregator(
     std::span<const SampleValueType> types, ProfileEncodingApi api
 )
