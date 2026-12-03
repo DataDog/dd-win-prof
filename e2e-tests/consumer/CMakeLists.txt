@@ -19,6 +19,8 @@ endif()
 file(TO_CMAKE_PATH "${DD_WIN_PROF_SOURCE_DIR}" DD_WIN_PROF_SOURCE_DIR)
 
 include(FetchContent)
+# Embedded/SDK consumers must explicitly select the exporter-free configuration.
+set(DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER OFF)
 FetchContent_Declare(dd-win-prof SOURCE_DIR "${DD_WIN_PROF_SOURCE_DIR}")
 FetchContent_MakeAvailable(dd-win-prof)
 

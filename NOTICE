@@ -6,3 +6,11 @@ Datadog
 Copyright 2025 Datadog, Inc.
 
 This product includes software developed at Datadog (https://www.datadoghq.com/).
+
+The profiling core is built from DataDog/libdd-c v0.1.0 (Apache License 2.0).
+Copyright 2026 Datadog, Inc. Its notices, third-party inventory and license texts
+are distributed under licenses/libdd-c in the release package.
+
+Optional standalone HTTP export (DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=ON)
+uses DataDog/libdatadog v51.0.0 (Apache License 2.0). When enabled, its notices
+and third-party inventory are distributed under licenses/libdatadog.
