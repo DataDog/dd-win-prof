@@ -787,6 +787,12 @@ TEST_F(ProfileExporterExportTests, HttpFailureStillResetsAndAllowsNextExport) {
 }
 
 TEST_F(ProfileExporterExportTests, HttpCustomDefinitionsSurviveReset) {
+  debugOutputDirectory =
+      std::filesystem::temp_directory_path() /
+      ("dd-win-prof-http-raw-" + std::to_string(::GetCurrentProcessId()) + "-" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directory(debugOutputDirectory));
+
   LocalHttpServer server;
   auto httpConfig = HttpConfiguration(server);
   const std::vector<SampleValueType> definitions{
@@ -794,6 +800,8 @@ TEST_F(ProfileExporterExportTests, HttpCustomDefinitionsSurviveReset) {
       {"cpu-time", "count"}
   };
   ProfileExporter exp(&httpConfig, definitions);
+  exp.SetDebugPprofPrefix((debugOutputDirectory / "profile_").string());
+  exp.SetDebugPprofFileWritingEnabled(true);
   ASSERT_TRUE(exp.Initialize());
   ASSERT_TRUE(exp.Add(CreateTestSample()));
   ASSERT_TRUE(exp.Export());
@@ -806,12 +814,55 @@ TEST_F(ProfileExporterExportTests, HttpCustomDefinitionsSurviveReset) {
   for (size_t i = 0; i < requests.size(); ++i) {
     EXPECT_EQ(Tag(requests[i].body, "profile_seq"), std::to_string(i));
     EXPECT_NE(requests[i].body.find("service:exporter-test"), std::string::npos);
+
+    // Verify libdatadog sends the exact libdd-c Zstd bytes without re-encoding.
+    const std::string suffix = "_" + std::to_string(i) + ".zstd.pprof";
+    std::filesystem::path debugFile;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(debugOutputDirectory)) {
+      if (entry.path().filename().string().ends_with(suffix)) {
+        debugFile = entry.path();
+        break;
+      }
+    }
+    ASSERT_FALSE(debugFile.empty()) << "Missing debug profile for export " << i;
+    std::ifstream in(debugFile, std::ios::binary);
+    const std::string diskBytes(
+        (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()
+    );
+    const std::string httpBytes = ExtractHttpTestProfile(requests[i].body);
+    EXPECT_EQ(httpBytes, diskBytes);
+
     WriteHttpTestProfile(
         "http-custom-" + std::to_string(i + 1) + ".pprof", requests[i].body
     );
   }
 }
 #endif  // DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+
+TEST_F(ProfileExporterExportTests, OptionalInvalidUtf8LabelPreservesSample) {
+  std::vector<uint8_t> delivered;
+  auto callback = [](const ProfilingData* data, void* userData) {
+    if (data && data->result == 0 && data->pprof_bytes && data->pprof_size > 0) {
+      auto& out = *static_cast<std::vector<uint8_t>*>(userData);
+      out.assign(data->pprof_bytes, data->pprof_bytes + data->pprof_size);
+    }
+  };
+  ProfileExporter exp(config.get(), sampleTypes, nullptr, callback, &delivered);
+  ASSERT_TRUE(exp.Initialize());
+  auto sample = CreateTestSample();
+  // Valid view_id with invalid UTF-8 view_name: optional label must be omitted
+  // rather than discarding the entire sample.
+  sample->SetRumViewContext({"valid-view-id", std::string("\xff\xfe", 2)});
+  EXPECT_TRUE(exp.Add(sample));
+  EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::Delivered);
+  exp.Cleanup();
+  ASSERT_GT(delivered.size(), 4u);
+  EXPECT_EQ(
+      std::vector<uint8_t>(delivered.begin(), delivered.begin() + 4),
+      (std::vector<uint8_t>{0x28, 0xb5, 0x2f, 0xfd})
+  );
+}
 
 // ===========================================================================
 // Failure-safe initialization and exactly-once final delivery

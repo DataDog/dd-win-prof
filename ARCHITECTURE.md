@@ -74,7 +74,7 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 - Suspends/resumes target threads safely for stack capture
 - Performs Windows-specific stack unwinding using `RtlVirtualUnwind` API
 - Validates stack pointers and handles exceptions
-- Captures up to 512 frames per sample
+- Captures up to 256 frames per sample
 - Uses dedicated Windows APIs (`GetThreadContext`, `RtlLookupFunctionEntry`)
 - avoid memory allocation to limit deadlock (i.e. suspended thread might own the malloc lock)
 
@@ -111,7 +111,7 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 **`Sample.cpp/.h`** - Individual sample representation
 - Contains:
   - `_timestamp` - High-precision sample timestamp
-  - `_callstack` - Vector of instruction pointer addresses (max 512)
+  - `_callstack` - Vector of instruction pointer addresses (max 256)
   - `_values` - Metrics values (CPU time, sample count, etc.)
   - `_threadInfo` - Associated thread information
 - Configurable values array size (default: 16 slots)
@@ -205,7 +205,7 @@ Function names are not symbolized by default. To enable symbolization, set `Prof
 
 **Hardcoded settings**:
 - Collection period: 60ms  
-- Max stack frames: 512
+- Max stack frames: 256
 
 ## Next steps 
 - lock provider: detect wait pauses (use Wait Chain Transversal Windows API)

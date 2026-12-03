@@ -1188,3 +1188,68 @@ TEST(ProfilingDataExportTests, CallbackCustomDefinitionsSurviveResetAndCleanup) 
     );
   }
 }
+
+TEST_F(ProfilingDataCallbackTests, SamplesWithLabelsSurviveStringClearBoundary) {
+  const auto previousValuesCount = Sample::ValuesCount;
+  struct RestoreValuesCount {
+    size_t count;
+    ~RestoreValuesCount() { Sample::SetValuesCount(count); }
+  } restore{previousValuesCount};
+
+  std::vector<SampleValueType> types{
+      {"cpu-time", "nanoseconds"}, {"cpu-samples", "count"}
+  };
+  Sample::SetValuesCount(types.size());
+  Configuration config;
+  config.ResetToDefaults();
+  config.SetExportEnabled(false);
+  CallbackContext context;
+  ProfileExporter exporter(&config, types, nullptr, CaptureCallback, &context);
+  ASSERT_TRUE(exporter.Initialize());
+
+  HANDLE threadHandle = nullptr;
+  ASSERT_TRUE(
+      ::DuplicateHandle(
+          ::GetCurrentProcess(),
+          ::GetCurrentThread(),
+          ::GetCurrentProcess(),
+          &threadHandle,
+          0,
+          FALSE,
+          DUPLICATE_SAME_ACCESS
+      )
+  );
+  auto threadInfo = std::make_shared<ThreadInfo>(::GetCurrentThreadId(), threadHandle);
+  const uint64_t frames[] = {0x1000, 0x2000};
+
+  // Record non-empty samples with thread, RUM, and UI-hang labels across the
+  // 10-reset string-clear boundary (cycles 1..11).
+  for (int cycle = 1; cycle <= 11; ++cycle) {
+    SCOPED_TRACE(cycle);
+    auto sample = std::make_shared<Sample>(
+        std::chrono::nanoseconds(1700000000000000000LL + cycle),
+        threadInfo,
+        frames,
+        std::size(frames)
+    );
+    sample->AddValue(1000000 * cycle, 0);
+    sample->AddValue(1, 1);
+    sample->SetRumViewContext({"view-" + std::to_string(cycle), "View"});
+    sample->SetUiHangSampleKind(
+        cycle % 2 == 0 ? UiHangSampleKind::Detected : UiHangSampleKind::Recovered
+    );
+    ASSERT_TRUE(exporter.Add(sample));
+    if (cycle < 11) {
+      ASSERT_TRUE(exporter.Export());
+    } else {
+      ASSERT_EQ(exporter.ExportFinal(), FinalExportStatus::Delivered);
+    }
+  }
+  exporter.Cleanup();
+  ASSERT_EQ(context.results.size(), 11u);
+  for (size_t i = 0; i < context.results.size(); ++i) {
+    EXPECT_EQ(context.results[i].result, 0u);
+    EXPECT_GT(context.results[i].pprof.size(), 4u);
+    EXPECT_EQ(context.results[i].isLast, i == 10u);
+  }
+}

@@ -26,6 +26,19 @@ ddc_profile_status String(ddc_profile* p, std::string_view s, ddc_profile_id& id
   return ddc_profile_intern_string(p, {s.data(), s.size()}, &id);
 }
 
+// Interns an optional metadata string. Invalid UTF-8 (e.g. narrow Windows
+// code-page paths) is omitted (id = 0) so the enclosing sample is preserved.
+ddc_profile_id OptionalString(ddc_profile* p, std::string_view s) {
+  if (s.empty()) return 0;
+  ddc_profile_id id = 0;
+  const auto status = String(p, s, id);
+  if (status == DDC_PROFILE_OK) return id;
+  LogOnce(
+      Warn, "Omitting optional metadata string that could not be interned: ", status
+  );
+  return 0;
+}
+
 // Called from a catch block; logging must not throw out of ExportFinal.
 void LogFinalExportException() noexcept {
   try {
@@ -170,10 +183,8 @@ void ProfileExporter::ReleaseResources(bool skipExporterCleanup) noexcept {
   _symbolication.reset();
   _persistentSymbolCache.clear();
   _currentExportLocationCache.clear();
-  _processLabel = {};
-  _uiHangTrueLabel = {};
-  _uiHangFalseLabel = {};
-  _threadKey = _nameKey = _viewKey = _endpointKey = 0;
+  _sampleLabels = {};
+  _labelsReady = false;
 }
 
 bool ProfileExporter::Initialize() {
@@ -330,25 +341,28 @@ dd_win_prof::StandaloneHttpSendResult ProfileExporter::SendHttp(
 }
 
 bool ProfileExporter::InternSampleLabels() {
+  _labelsReady = false;
   auto* p = _aggregator->GetProfile();
+  SampleLabels next{};
   ddc_profile_id key = 0, value = 0;
   if (String(p, "process_id", key) != DDC_PROFILE_OK ||
       String(p, std::to_string(::GetCurrentProcessId()), value) != DDC_PROFILE_OK)
     return false;
-  _processLabel = {};
-  _processLabel.key = key;
-  _processLabel.str = value;
-  _uiHangTrueLabel = {};
-  _uiHangFalseLabel = {};
+  next.processLabel.key = key;
+  next.processLabel.str = value;
   if (String(p, "UIHang", key) != DDC_PROFILE_OK ||
-      String(p, "true", _uiHangTrueLabel.str) != DDC_PROFILE_OK ||
-      String(p, "false", _uiHangFalseLabel.str) != DDC_PROFILE_OK)
+      String(p, "true", next.uiHangTrueLabel.str) != DDC_PROFILE_OK ||
+      String(p, "false", next.uiHangFalseLabel.str) != DDC_PROFILE_OK)
     return false;
-  _uiHangTrueLabel.key = _uiHangFalseLabel.key = key;
-  return String(p, "thread id", _threadKey) == DDC_PROFILE_OK &&
-         String(p, "thread_name", _nameKey) == DDC_PROFILE_OK &&
-         String(p, "rum.view_id", _viewKey) == DDC_PROFILE_OK &&
-         String(p, "trace endpoint", _endpointKey) == DDC_PROFILE_OK;
+  next.uiHangTrueLabel.key = next.uiHangFalseLabel.key = key;
+  if (String(p, "thread id", next.threadKey) != DDC_PROFILE_OK ||
+      String(p, "thread_name", next.nameKey) != DDC_PROFILE_OK ||
+      String(p, "rum.view_id", next.viewKey) != DDC_PROFILE_OK ||
+      String(p, "trace endpoint", next.endpointKey) != DDC_PROFILE_OK)
+    return false;
+  _sampleLabels = next;
+  _labelsReady = true;
+  return true;
 }
 
 std::optional<ddc_profile_id> ProfileExporter::InternLocation(uint64_t address) {
@@ -365,16 +379,17 @@ std::optional<ddc_profile_id> ProfileExporter::InternLocation(uint64_t address) 
   ddc_profile_mapping m{};
   ddc_profile_function f{};
   ddc_profile_location l{};
-  if (String(p, info.ModuleName, m.filename) != DDC_PROFILE_OK ||
-      String(p, info.BuildId, m.build_id) != DDC_PROFILE_OK ||
-      String(p, info.FunctionName, f.name) != DDC_PROFILE_OK ||
-      String(p, info.FileName, f.filename) != DDC_PROFILE_OK)
-    return std::nullopt;
+  m.filename = OptionalString(p, info.ModuleName);
+  m.build_id = OptionalString(p, info.BuildId);
+  f.name = OptionalString(p, info.FunctionName);
+  f.filename = OptionalString(p, info.FileName);
   m.memory_start = info.ModuleBaseAddress;
   m.memory_limit = info.ModuleBaseAddress + info.ModuleSize;
   if ((m.filename || m.build_id) &&
-      ddc_profile_intern_mapping(p, &m, &l.mapping) != DDC_PROFILE_OK)
-    return std::nullopt;
+      ddc_profile_intern_mapping(p, &m, &l.mapping) != DDC_PROFILE_OK) {
+    LogOnce(Warn, "Omitting mapping that could not be interned for location");
+    l.mapping = 0;
+  }
   f.system_name = f.name;
   if (ddc_profile_intern_function(p, &f, &l.function) != DDC_PROFILE_OK)
     return std::nullopt;
@@ -395,29 +410,29 @@ std::optional<ddc_profile_id> ProfileExporter::CreateLabelSet(
   auto* p = _aggregator->GetProfile();
   std::array<ddc_profile_label, 6> labels{};
   size_t count = 0;
-  auto str = [&](ddc_profile_id key, const std::string& value) {
-    ddc_profile_id id = 0;
-    if (String(p, value, id) != DDC_PROFILE_OK) return false;
-    labels[count].key = key;
-    labels[count++].str = id;
-    return true;
+  auto addOptionalStr = [&](ddc_profile_id key, const std::string& value) {
+    const ddc_profile_id id = OptionalString(p, value);
+    if (id != 0) {
+      labels[count].key = key;
+      labels[count++].str = id;
+    }
   };
-  labels[count++] = _processLabel;
+  labels[count++] = _sampleLabels.processLabel;
   if (uiHangKind == UiHangSampleKind::Detected)
-    labels[count++] = _uiHangTrueLabel;
+    labels[count++] = _sampleLabels.uiHangTrueLabel;
   else if (uiHangKind == UiHangSampleKind::Recovered)
-    labels[count++] = _uiHangFalseLabel;
+    labels[count++] = _sampleLabels.uiHangFalseLabel;
   if (thread) {
-    labels[count].key = _threadKey;
+    labels[count].key = _sampleLabels.threadKey;
     labels[count].is_numeric = 1;
     labels[count++].num = thread->GetThreadId();
-    if (thread->GetThreadName(_threadNameScratch) && !str(_nameKey, _threadNameScratch))
-      return std::nullopt;
+    if (thread->GetThreadName(_threadNameScratch))
+      addOptionalStr(_sampleLabels.nameKey, _threadNameScratch);
   }
   if (!view.view_id.empty()) {
-    if (!str(_viewKey, view.view_id)) return std::nullopt;
-    if (!view.view_name.empty() && !str(_endpointKey, view.view_name))
-      return std::nullopt;
+    addOptionalStr(_sampleLabels.viewKey, view.view_id);
+    if (!view.view_name.empty())
+      addOptionalStr(_sampleLabels.endpointKey, view.view_name);
   }
   ddc_profile_id id = 0;
   if (ddc_profile_intern_labels(p, labels.data(), count, &id) != DDC_PROFILE_OK)
@@ -426,7 +441,7 @@ std::optional<ddc_profile_id> ProfileExporter::CreateLabelSet(
 }
 
 bool ProfileExporter::Add(std::shared_ptr<Sample> const& sample) {
-  if (_state != State::Ready || !sample) return false;
+  if (_state != State::Ready || !_labelsReady || !sample) return false;
   _locationScratch.clear();
   for (auto address : sample->GetFrames()) {
     auto id = InternLocation(address);
@@ -478,12 +493,13 @@ bool ProfileExporter::Export() {
     return false;
   }
 
-  const auto end = std::chrono::system_clock::now();
+  const auto effectiveEnd =
+      std::max(_profileStartTime, std::chrono::system_clock::now());
   const int64_t startMs = ToUnixTimeMs(_profileStartTime);
-  const int64_t endMs = std::max(startMs, ToUnixTimeMs(end));
+  const int64_t endMs = ToUnixTimeMs(effectiveEnd);
   const auto status = ExportCurrentProfile(false, startMs, endMs);
   // Reset even after failed delivery so the next export can recover.
-  const bool prepared = FinishExport(end, false);
+  const bool prepared = FinishExport(effectiveEnd, false);
   return IsExportSuccessful(status) && prepared;
 }
 
@@ -501,9 +517,10 @@ FinalExportStatus ProfileExporter::ExportFinal() noexcept {
   auto status = FinalExportStatus::InternalError;
   FinalProgress progress;
   try {
-    const auto end = std::chrono::system_clock::now();
+    const auto effectiveEnd =
+        std::max(_profileStartTime, std::chrono::system_clock::now());
     const int64_t startMs = ToUnixTimeMs(_profileStartTime);
-    const int64_t endMs = std::max(startMs, ToUnixTimeMs(end));
+    const int64_t endMs = ToUnixTimeMs(effectiveEnd);
     status = ExportCurrentProfile(true, startMs, endMs, &progress);
   } catch (...) {
     LogFinalExportException();
@@ -636,11 +653,12 @@ bool ProfileExporter::FinishExport(
   _profileStartTime = end;
   _samplesSinceExport = 0;
   ++_currentExportId;
-  // Reclaim exceptional symbol/address churn instead of retaining an unbounded
-  // persistent metadata high-water mark. Active small workloads stay cached.
-  if (_persistentSymbolCache.size() > 10000) {
-    decltype(_persistentSymbolCache)().swap(_persistentSymbolCache);
-    _symbolication->ClearCaches();
+  if (_currentExportId % 100 == 0 && _persistentSymbolCache.size() > 10000) {
+    Log::Warn(
+        "Persistent symbol cache size (",
+        _persistentSymbolCache.size(),
+        ") exceeds threshold"
+    );
   }
   if (_locationScratch.capacity() > 4096)
     std::vector<ddc_profile_id>().swap(_locationScratch);
@@ -686,6 +704,7 @@ bool ProfileExporter::WriteDebugFiles(
                     std::to_string(_currentExportId);
   std::ofstream profile(stem + ".zstd.pprof", std::ios::binary);
   profile.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  profile.close();
   if (!profile) {
     Log::Warn("Failed to write debug profile");
     success = false;
@@ -693,6 +712,7 @@ bool ProfileExporter::WriteDebugFiles(
   if (!rum.empty()) {
     std::ofstream metadata(stem + ".rum-views.json", std::ios::binary);
     metadata << rum;
+    metadata.close();
     if (!metadata) {
       Log::Warn("Failed to write RUM records file");
       success = false;

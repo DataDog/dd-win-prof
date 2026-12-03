@@ -169,8 +169,18 @@ class ProfileExporter : public IProfileExporter {
   std::unordered_map<uint64_t, ddc_profile_id> _currentExportLocationCache;
   std::vector<ddc_profile_id> _locationScratch;
   std::string _threadNameScratch;
-  ddc_profile_label _processLabel{}, _uiHangTrueLabel{}, _uiHangFalseLabel{};
-  ddc_profile_id _threadKey = 0, _nameKey = 0, _viewKey = 0, _endpointKey = 0;
+  struct SampleLabels {
+    ddc_profile_label processLabel{};
+    ddc_profile_label uiHangTrueLabel{};
+    ddc_profile_label uiHangFalseLabel{};
+    ddc_profile_id threadKey = 0;
+    ddc_profile_id nameKey = 0;
+    ddc_profile_id viewKey = 0;
+    ddc_profile_id endpointKey = 0;
+  };
+
+  SampleLabels _sampleLabels{};
+  bool _labelsReady = false;
   uint32_t _currentExportId = 0;
   uint64_t _samplesSinceExport = 0;
   unsigned _resetsSinceStringClear = 0;

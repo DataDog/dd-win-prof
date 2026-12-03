@@ -62,10 +62,16 @@ install(TARGETS dd-win-prof
    RUNTIME DESTINATION bin
    ARCHIVE DESTINATION lib
 )
-# The exported target's include path is <prefix>/include, so install the public header
-# there too. ${dd-win-prof_SOURCE_DIR} is set by FetchContent; with add_subdirectory
-# use the path you added.
+# The exported target's include path is <prefix>/include, so install the public
+# header (and the callback/RUM bridge headers when using SetupProfilingDataCallback).
+# ${dd-win-prof_SOURCE_DIR} is set by FetchContent; with add_subdirectory use the
+# path you added.
 install(FILES "${dd-win-prof_SOURCE_DIR}/src/dd-win-prof/include/dd-win-prof.h" DESTINATION include)
+install(FILES
+   "${dd-win-prof_SOURCE_DIR}/src/dd-win-prof/include/internal/dd-win-rum-private.h"
+   "${dd-win-prof_SOURCE_DIR}/src/dd-win-prof/include/internal/error.h"
+   DESTINATION include/internal
+)
 ```
 
 ## Configuration

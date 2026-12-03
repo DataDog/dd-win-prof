@@ -14,7 +14,10 @@ set(DD_WIN_PROF_LIBDD_C_SOURCE_DIR "" CACHE PATH
     "Local libdd-c source root (development override; not fetched or modified)"
 )
 
-if(DD_WIN_PROF_LIBDD_C_SOURCE_DIR)
+set(_ddc_source "")
+if(TARGET ddc::profiling)
+    message(STATUS "libdd-c profiling: reusing existing ddc::profiling target")
+elseif(DD_WIN_PROF_LIBDD_C_SOURCE_DIR)
     get_filename_component(_ddc_source "${DD_WIN_PROF_LIBDD_C_SOURCE_DIR}" ABSOLUTE)
     if(NOT EXISTS "${_ddc_source}/profiling/include/ddc/profiling.h")
         message(FATAL_ERROR "libdd-c source must provide profiling/include/ddc/profiling.h: ${_ddc_source}")
@@ -33,14 +36,18 @@ else()
     set(_ddc_source "${dd_win_prof_libdd_c_SOURCE_DIR}")
 endif()
 
-if(NOT TARGET ddc::profiling OR
-   NOT EXISTS "${_ddc_source}/profiling/include/ddc/profiling.h" OR
-   NOT EXISTS "${_ddc_source}/profiling/include/ddc/profiling_helpers.h")
-    message(FATAL_ERROR "libdd-c source must provide ddc::profiling and its public ddc/profiling.h and ddc/profiling_helpers.h APIs")
+if(NOT TARGET ddc::profiling)
+    message(FATAL_ERROR "libdd-c source must provide the ddc::profiling target")
 endif()
-message(STATUS "libdd-c profiling source: ${_ddc_source} (release ${DD_WIN_PROF_LIBDD_C_VERSION})")
-if(DD_WIN_PROF_BUILD_INSTALL)
-    install(FILES "${_ddc_source}/LICENSE" "${_ddc_source}/NOTICE"
-        "${_ddc_source}/LICENSE-3rdparty.csv" DESTINATION licenses/libdd-c)
-    install(DIRECTORY "${_ddc_source}/vendor/licenses/" DESTINATION licenses/libdd-c/vendor)
+if(_ddc_source)
+    if(NOT EXISTS "${_ddc_source}/profiling/include/ddc/profiling.h" OR
+       NOT EXISTS "${_ddc_source}/profiling/include/ddc/profiling_helpers.h")
+        message(FATAL_ERROR "libdd-c source must provide ddc/profiling.h and ddc/profiling_helpers.h")
+    endif()
+    message(STATUS "libdd-c profiling source: ${_ddc_source} (release ${DD_WIN_PROF_LIBDD_C_VERSION})")
+    if(DD_WIN_PROF_BUILD_INSTALL)
+        install(FILES "${_ddc_source}/LICENSE" "${_ddc_source}/NOTICE"
+            "${_ddc_source}/LICENSE-3rdparty.csv" DESTINATION licenses/libdd-c)
+        install(DIRECTORY "${_ddc_source}/vendor/licenses/" DESTINATION licenses/libdd-c/vendor)
+    endif()
 endif()
