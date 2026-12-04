@@ -4,23 +4,19 @@
 
 #include "ProfileExporter.h"
 
-#include <fcntl.h>
-#include <io.h>
-
 #include <algorithm>
 #include <cassert>
-#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
-#include <fstream>
 #include <iostream>
 #include <sstream>
 
 #include "LibDatadogHelper.h"
 #include "Log.h"
 #include "OsSpecificApi.h"
+#include "ScopedHandle.h"
 #include "Uuid.h"
 #include "pch.h"
 #include "version.h"
@@ -353,12 +349,14 @@ bool ProfileExporter::Add(std::shared_ptr<Sample> const& sample) {
   const UiHangSampleKind uiHangKind = sample->GetUiHangSampleKind();
 
   // Create labelset for this sample (includes thread name and RUM labels if available)
-  ddog_prof_LabelSetId labelsetId = CreateLabelSet(
+  auto labelsetId = CreateLabelSet(
       _sampleLabels, threadInfo, rumView, uiHangKind, sample->GetHangId()
   );
 
+  if (!labelsetId) return false;
+
   // Add sample to aggregator with labels
-  if (!_aggregator->AddSample(locationIds, sampleValues, timestampNs, labelsetId)) {
+  if (!_aggregator->AddSample(locationIds, sampleValues, timestampNs, *labelsetId)) {
     return false;
   }
   ++_samplesSinceExport;
@@ -473,8 +471,6 @@ FinalExportStatus ProfileExporter::ExportCurrentProfile(
   if (!lastCall && !_profilingDataCallback) {
     takeRumRecords();
   }
-  const bool localWritten =
-      WriteDebugFiles(profile.get(), rum.recordsJson, endUnixTimeMs);
 
   // HTTP export consumes the profile, so read its bytes first.
   auto bytes = _encodingApi.bytes(profile.get());
@@ -489,6 +485,7 @@ FinalExportStatus ProfileExporter::ExportCurrentProfile(
     return FinalExportStatus::ProfileBuildFailed;
   }
 
+  const bool localWritten = WriteDebugFiles(bytes.ok, rum.recordsJson, endUnixTimeMs);
   LogExport(lastCall, endUnixTimeMs - startUnixTimeMs, bytes.ok.len);
   if (_profilingDataCallback) {
     markCallbackNotified();
@@ -558,26 +555,72 @@ void ProfileExporter::DiscardRumRecords() {
 }
 
 bool ProfileExporter::WriteDebugFiles(
-    const ddog_prof_EncodedProfile* profile,
+    const ddog_ByteSlice& bytes,
     const std::string& rumRecordsJson,
     int64_t endUnixTimeMs
 ) {
-  if (!_debugPprofFileWritingEnabled || _debugPprofPrefix.empty()) {
+  if (!_debugPprofFileWritingEnabled || _debugPprofPrefix.empty()) return true;
+
+  const std::time_t seconds = endUnixTimeMs / 1000;
+  std::tm utc{};
+  char stamp[32];
+  if (gmtime_s(&utc, &seconds) != 0 ||
+      !std::strftime(stamp, sizeof(stamp), "%Y%m%dT%H%M%SZ", &utc)) {
+    Log::Error("Invalid timestamp for debug profile");
+    return false;
+  }
+  const auto prefix =
+      std::format("{}{}_{:03}", _debugPprofPrefix, stamp, endUnixTimeMs % 1000);
+  for (uint32_t collision = 0;; ++collision) {
+    const auto stem = std::format("{}_{:010}", prefix, collision);
+    // A user may have moved just the pprof and left its companion behind.
+    const auto rumPath = stem + ".rum-views.json";
+    if (::GetFileAttributesA(rumPath.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+    auto create = [](const std::string& path) {
+      return ScopedHandle(
+          ::CreateFileA(
+              path.c_str(),
+              GENERIC_WRITE,
+              FILE_SHARE_READ,
+              nullptr,
+              CREATE_NEW,
+              FILE_ATTRIBUTE_NORMAL,
+              nullptr
+          )
+      );
+    };
+    // Reserve the shared stem, across all processes and sessions writing here.
+    // Existing second-resolution files have different names and remain readable.
+    const auto profilePath = stem + ".zstd.pprof";
+    ScopedHandle profile = create(profilePath);
+    if (!profile.IsValid()) {
+      auto error = ::GetLastError();
+      if (error == ERROR_FILE_EXISTS) continue;
+      Log::Error("Cannot create debug pprof file ", stem, ": ", error);
+      return false;
+    }
+    auto write = [](HANDLE file, const void* data, size_t size) {
+      DWORD written = 0;
+      return size <= MAXDWORD &&
+             ::WriteFile(file, data, static_cast<DWORD>(size), &written, nullptr) &&
+             written == size;
+    };
+    if (!write(profile, bytes.ptr, bytes.len)) {
+      Log::Error("Failed to write debug pprof file ", stem);
+      return false;
+    }
+    Log::Info(
+        "Successfully wrote ", bytes.len, " bytes to pprof file ", stem, ".zstd.pprof"
+    );
+    if (!rumRecordsJson.empty()) {
+      ScopedHandle rum = create(rumPath);
+      if (!rum.IsValid() || !write(rum, rumRecordsJson.data(), rumRecordsJson.size())) {
+        Log::Error("Failed to write RUM records file ", stem);
+        return false;
+      }
+    }
     return true;
   }
-  bool success = true;
-  if (!WritePprofFile(profile)) {
-    Log::Warn("Failed to write debug pprof file (continuing with export)");
-    success = false;
-  }
-  if (!rumRecordsJson.empty()) {
-    ddog_Timespec time = {endUnixTimeMs / 1000, 0};
-    if (!WriteRumRecordsFile(rumRecordsJson, time)) {
-      Log::Warn("Failed to write RUM records file (continuing with export)");
-      success = false;
-    }
-  }
-  return success;
 }
 
 bool ProfileExporter::DeliverProfileToCallback(
@@ -1226,7 +1269,7 @@ bool ProfileExporter::InternSampleLabels(SampleLabels& labels) {
   return true;
 }
 
-ddog_prof_LabelSetId ProfileExporter::CreateLabelSet(
+std::optional<ddog_prof_LabelSetId> ProfileExporter::CreateLabelSet(
     const SampleLabels& labels,
     std::shared_ptr<ThreadInfo> threadInfo,
     const RumViewContext& rumView,
@@ -1236,7 +1279,7 @@ ddog_prof_LabelSetId ProfileExporter::CreateLabelSet(
   // Get profile for interning operations
   ddog_prof_Profile* profile = _aggregator->GetProfile();
   if (!profile) {
-    return ddog_prof_LabelSetId{};
+    return std::nullopt;
   }
 
   std::vector<ddog_prof_LabelId> labelIdArray;
@@ -1261,6 +1304,7 @@ ddog_prof_LabelSetId ProfileExporter::CreateLabelSet(
     } else {
       ddog_Error_drop(&label.err);
       LogOnce(Error, "Failed to intern hang id numeric label");
+      return std::nullopt;
     }
   }
 
@@ -1279,6 +1323,9 @@ ddog_prof_LabelSetId ProfileExporter::CreateLabelSet(
           threadIdLabelResult.tag,
           ")"
       );
+      ddog_Error_drop(&threadIdLabelResult.err);
+      // An episode cannot be paired without both thread id and hang id.
+      if (hangId != 0) return std::nullopt;
     }
 
     std::string name;
@@ -1351,158 +1398,15 @@ ddog_prof_LabelSetId ProfileExporter::CreateLabelSet(
   auto labelsetResult = ddog_prof_Profile_intern_labelset(profile, labelSlice);
   if (labelsetResult.tag !=
       DDOG_PROF_LABEL_SET_ID_RESULT_OK_GENERATIONAL_ID_LABEL_SET_ID) {
+    ddog_Error_drop(&labelsetResult.err);
     LogOnce(Error, "Failed to intern labelset (tag: ", labelsetResult.tag, ")");
-    return ddog_prof_LabelSetId{};
+    return std::nullopt;
   }
 
   return labelsetResult.ok;
 }
 
 uint32_t ProfileExporter::GetCurrentProcessId() { return ::GetCurrentProcessId(); }
-
-bool ProfileExporter::WritePprofFile(const ddog_prof_EncodedProfile* encodedProfile) {
-  if (!encodedProfile || _debugPprofPrefix.empty()) {
-    return false;
-  }
-
-  // Use current time since we can't get the start time directly from encoded profile
-  auto now = std::chrono::system_clock::now();
-  auto time_t_now = std::chrono::system_clock::to_time_t(now);
-  ddog_Timespec startTime = {static_cast<int64_t>(time_t_now), 0};
-
-  int fd = -1;
-  if (!CreatePprofFile(startTime, &fd)) {
-    return false;
-  }
-
-  // RAII-style cleanup for file descriptor
-  auto cleanup = [&fd]() {
-    if (fd != -1) {
-      _close(fd);
-    }
-  };
-
-  bool success = WriteProfileToFile(encodedProfile, fd);
-  cleanup();
-  return success;
-}
-
-bool ProfileExporter::WriteRumRecordsFile(
-    const std::string& json, const ddog_Timespec& startTime
-) {
-  if (json.empty() || _debugPprofPrefix.empty()) {
-    return false;
-  }
-
-  constexpr size_t k_max_time_length = 128;
-  char time_start[k_max_time_length] = {};
-
-  std::tm tm_storage;
-  if (gmtime_s(&tm_storage, &startTime.seconds) != 0) {
-    Log::Debug("Failed to convert timestamp: cannot write RUM records to disk");
-    return false;
-  }
-
-  std::strftime(time_start, std::size(time_start), "%Y%m%dT%H%M%SZ", &tm_storage);
-
-  char filename[MAX_PATH];
-  std::snprintf(
-      filename,
-      std::size(filename),
-      "%s%s.rum-views.json",
-      _debugPprofPrefix.c_str(),
-      time_start
-  );
-
-  Log::Debug("Writing RUM records to file ", filename);
-
-  std::ofstream ofs(filename, std::ios::binary);
-  if (!ofs) {
-    Log::Error("Failed to create RUM records file: '", filename, "'");
-    return false;
-  }
-
-  ofs.write(json.data(), json.size());
-  if (!ofs) {
-    Log::Error("Failed to write RUM records to file: '", filename, "'");
-    return false;
-  }
-
-  Log::Info("Successfully wrote RUM records to ", filename);
-  return true;
-}
-
-bool ProfileExporter::CreatePprofFile(const ddog_Timespec& startTime, int* fd) {
-  constexpr size_t k_max_time_length = 128;
-  char time_start[k_max_time_length] = {};
-
-  // Convert timestamp to formatted string
-  std::tm tm_storage;
-  if (gmtime_s(&tm_storage, &startTime.seconds) != 0) {
-    Log::Debug("Failed to convert timestamp: cannot write profile to disk");
-    return false;
-  }
-
-  std::strftime(time_start, std::size(time_start), "%Y%m%dT%H%M%SZ", &tm_storage);
-
-  // Keep .pprof last for existing profile-discovery globs.
-  char filename[MAX_PATH];
-  std::snprintf(
-      filename,
-      std::size(filename),
-      "%s%s.zstd.pprof",
-      _debugPprofPrefix.c_str(),
-      time_start
-  );
-
-  Log::Debug("Writing pprof to file ", filename);
-
-  // Create file with read/write permissions for user only
-  constexpr int read_write_user_only = _S_IREAD | _S_IWRITE;
-  if (_sopen_s(
-          fd, filename, _O_CREAT | _O_RDWR | _O_BINARY, _SH_DENYNO, read_write_user_only
-      ) != 0) {
-    char errorBuffer[256];
-    strerror_s(errorBuffer, sizeof(errorBuffer), errno);
-    Log::Error("Failed to create pprof file: '", filename, "'  - Error: ", errorBuffer);
-    return false;
-  }
-
-  return true;
-}
-
-bool ProfileExporter::WriteProfileToFile(
-    const ddog_prof_EncodedProfile* encodedProfile, int fd
-) {
-  // Get the profile bytes using the new API
-  auto bytesResult = ddog_prof_EncodedProfile_bytes(
-      const_cast<ddog_prof_EncodedProfile*>(encodedProfile)
-  );
-  if (bytesResult.tag != DDOG_PROF_RESULT_BYTE_SLICE_OK_BYTE_SLICE) {
-    Log::Error("Failed to get profile bytes from encoded profile");
-    return false;
-  }
-
-  const ddog_Slice_U8& buffer = bytesResult.ok;
-  int bytes_written = _write(fd, buffer.ptr, static_cast<unsigned int>(buffer.len));
-
-  if (bytes_written <= 0) {
-    char errorBuffer[256];
-    strerror_s(errorBuffer, sizeof(errorBuffer), errno);
-    Log::Error("Failed to write byte buffer to file: ", errorBuffer);
-    return false;
-  }
-
-  if (static_cast<size_t>(bytes_written) != buffer.len) {
-    Log::Error(
-        "Partial write to file: wrote ", bytes_written, " bytes out of ", buffer.len
-    );
-    return false;
-  }
-
-  Log::Info("Successfully wrote ", bytes_written, " bytes to pprof file");
-  return true;
-}
 
 void ProfileExporter::EscapeJsonString(std::ostream& out, const std::string& s) {
   for (char c : s) {

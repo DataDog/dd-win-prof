@@ -88,6 +88,10 @@ class ValidateUiHangsTest(unittest.TestCase):
     def test_overlapping_pairs_across_profiles(self):
         self.run_episodes(self.episode() + self.episode(2, 8), 2, middle=True)
 
+    def test_same_thread_cannot_start_a_second_hang_before_recovery(self):
+        with self.assertRaisesRegex(ValidationError, "overlapping hangs on thread 1"):
+            self.run_episodes(self.episode() + self.episode(1, 8), 2)
+
     def test_hang_id_must_be_positive_numeric(self):
         for value in (0, -1, "7"):
             with self.subTest(value=value), self.assertRaisesRegex(ValidationError, "positive numeric"):

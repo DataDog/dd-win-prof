@@ -164,11 +164,18 @@ def pair_events(events, allow_final_start=False):
     """Return completed pairs in detection order and the optional open episode."""
     groups = {}
     owners = {}
+    open_ids = {}
     events = sorted(events, key=lambda e: e.timestamp_ns)
     for event in events:
         thread_id, hang_id = key = hang_key(event)
         if owners.setdefault(hang_id, thread_id) != thread_id:
             raise ValidationError(f"hang id {hang_id} used by multiple threads")
+        if event.label("UIHang") == "true":
+            if thread_id in open_ids:
+                raise ValidationError(f"overlapping hangs on thread {thread_id}")
+            open_ids[thread_id] = hang_id
+        elif open_ids.pop(thread_id, None) != hang_id:
+            raise ValidationError(f"recovery without matching open hang on thread {thread_id}")
         groups.setdefault(key, []).append(event)
     pairs = []
     active = None

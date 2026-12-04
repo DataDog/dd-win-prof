@@ -352,30 +352,38 @@ void UiHangDetector::ClearHang() {
   _hangView = {};
 }
 
-bool UiHangDetector::CaptureHangContext() {
+bool IUiHangDetectorRuntime::CaptureThreadStack(
+    const std::shared_ptr<ThreadInfo>& thread,
+    uint64_t* frames,
+    uint16_t& framesCount,
+    bool& isTruncated
+) {
   StackFrameCollector::CheckLoaderFlags();
+  StackFrameCollector collector;
   CONTEXT seedContext;
-  auto frames = _hangFrames.data();
-  const auto handle = _pThreadInfo->GetOsThreadHandle();
-  if (!_stackFrameCollector.TrySuspendThread(_pThreadInfo, seedContext)) {
+  const auto handle = thread->GetOsThreadHandle();
+  if (!collector.TrySuspendThread(thread, seedContext)) {
     return false;
   }
+  bool captured =
+      collector.CaptureStack(handle, seedContext, frames, framesCount, isTruncated);
+  ::ResumeThread(handle);
+  return captured;
+}
 
+bool UiHangDetector::CaptureHangContext() {
   bool isTruncated = false;
   uint16_t framesCount = MaxFrameCount;
-  bool isStackCaptured = _stackFrameCollector.CaptureStack(
-      handle, seedContext, frames, framesCount, isTruncated
-  );
-  // resume the thread before doing any allocation that could cause a deadlock
-  ::ResumeThread(handle);
-
-  if (!isStackCaptured || framesCount == 0) {
+  if (!_runtime.CaptureThreadStack(
+          _pThreadInfo, _hangFrames.data(), framesCount, isTruncated
+      ) ||
+      framesCount == 0) {
     return false;
   }
 
   // set a null address for the last frame in case of truncated stack
   if (isTruncated) {
-    frames[framesCount - 1] = 0;
+    _hangFrames[framesCount - 1] = 0;
   }
 
   _hangFrameCount = framesCount;
@@ -499,21 +507,17 @@ void UiHangDetector::WatchdogLoop() {
         auto now = _runtime.GetHighPrecisionTimestamp();
         auto probingDuration = now - _postProbeTimestamp;
         if (probingDuration >= dd_win_prof::kHangThresholdMs) {
-          _state = WatchdogState::Hang;
-          _hangDetectionTimestamp = now;
-
-          // from now on, we are in a hang state, so we don't want to generate Wait
-          // samples for the hang duration, but we want to generate a sample for the
-          // hang start
-          _currentHangId = ++_lastHangId;
           {
-            // Serialize publication with the hook: an acknowledgement racing
-            // detection must not be followed by publishing a stale ID. Never
-            // hold the hook lock while suspending the UI thread.
+            // Commit the entire transition against the hook's acknowledgement.
+            // Never post a message or suspend the UI thread while holding this lock.
             std::lock_guard<std::mutex> lock(_instanceMutex);
-            if (!_isProcessed.load()) {
-              _pThreadInfo->SetCurrentHangId(_currentHangId);
+            if (_isProcessed.load()) {
+              continue;  // already responsive: no episode, post again next tick
             }
+            _state = WatchdogState::Hang;
+            _hangDetectionTimestamp = now;
+            _currentHangId = ++_lastHangId;
+            _pThreadInfo->SetCurrentHangId(_currentHangId);
           }
 
           // we assume that the hang started AFTER the last non-hang check

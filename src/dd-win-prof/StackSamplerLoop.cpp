@@ -156,6 +156,7 @@ void StackSamplerLoop::CpuProfilingIteration() {
 
       // sample only if the thread is currently running on a core
       auto lastConsumption = pThreadInfo->GetCpuConsumption();
+      const auto waitBaseline = pThreadInfo->GetLastWaitSampleTimestamp();
       auto [isRunning, currentConsumption, failure] =
           OsSpecificApi::IsRunning(pThreadInfo->GetOsThreadHandle());
 
@@ -172,7 +173,7 @@ void StackSamplerLoop::CpuProfilingIteration() {
         // TODO: not sure if a wait sample should be generated in case it was waiting
         // when we detect that it is now running...
         //       maybe the cpu iteration should happen before the walltime iteration?
-        pThreadInfo->SetLastWaitSampleTimestamp(0ns);
+        pThreadInfo->ResetWaitIfUnchanged(waitBaseline);
 
         auto cpuDelta = currentConsumption - lastConsumption;
 
@@ -356,14 +357,8 @@ void StackSamplerLoop::CollectOneThreadSample(
         // compute the "current" wait duration
         // since we don't have the start/ end time of the wait, we "jump" from wait to
         // wait
-        auto lastWaitTimestamp =
-            pThreadInfo->SetLastWaitSampleTimestamp(thisSampleTimestamp);
-        if (lastWaitTimestamp != 0ns) {
-          waitDuration = thisSampleTimestamp - lastWaitTimestamp;
-        } else {
-          waitDuration = _samplingPeriod;  // at least one sampling period has elapsed
-                                           // since the last wait sample
-        }
+        waitDuration =
+            pThreadInfo->ConsumeWaitDuration(thisSampleTimestamp, _samplingPeriod);
       }
 
       _pWallTimeProvider->Add(std::move(sample), duration, waitDuration, waitingReason);

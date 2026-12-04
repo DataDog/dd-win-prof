@@ -170,6 +170,7 @@ class ProfileExporter : public IProfileExporter {
   void CleanupExporter();
 
  private:
+  friend class ProfileExporterExportTests;
   struct EncodedProfileDeleter {
     void operator()(ddog_prof_EncodedProfile* profile) const;
   };
@@ -195,7 +196,7 @@ class ProfileExporter : public IProfileExporter {
   RumExportData CollectRumRecords();
   void DiscardRumRecords();
   bool WriteDebugFiles(
-      const ddog_prof_EncodedProfile* profile,
+      const ddog_ByteSlice& bytes,
       const std::string& rumRecordsJson,
       int64_t endUnixTimeMs
   );
@@ -234,19 +235,13 @@ class ProfileExporter : public IProfileExporter {
   };
 
   bool InternSampleLabels(SampleLabels& labels);
-  ddog_prof_LabelSetId CreateLabelSet(
+  std::optional<ddog_prof_LabelSetId> CreateLabelSet(
       const SampleLabels& labels,
       std::shared_ptr<ThreadInfo> threadInfo,
       const RumViewContext& rumView,
       UiHangSampleKind uiHangKind,
       uint64_t hangId
   );
-
-  // Debug file writing methods
-  bool WritePprofFile(const ddog_prof_EncodedProfile* encodedProfile);
-  bool WriteRumRecordsFile(const std::string& json, const ddog_Timespec& startTime);
-  bool CreatePprofFile(const ddog_Timespec& startTime, int* fd);
-  bool WriteProfileToFile(const ddog_prof_EncodedProfile* encodedProfile, int fd);
 
   // System information helpers
   uint32_t GetCurrentProcessId();

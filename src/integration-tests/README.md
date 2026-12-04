@@ -4,6 +4,11 @@ End-to-end integration tests that run the **Runner** executable and validate the
 
 Unlike the unit tests in `src/Tests/` (C++ / Google Test), these tests exercise the full profiling pipeline: profiler setup, sample collection, export, and file output. A Python helper decompresses current Zstd pprof files and historical LZ4 files. New debug files use the `.zstd.pprof` suffix. Historical files may use `.lz4.pprof`; detect compression from the bytes, not the filename.
 
+Debug filenames sort by UTC export time, millisecond and collision index. Each
+export gets a new file, even when a periodic and final export share a timestamp.
+Its `.rum-views.json` companion, if present, shares the stem before `.zstd.pprof`.
+The readers also accept historical second-resolution filenames.
+
 ## Prerequisites
 
 - **Runner.exe** built (Debug or Release) -- see [`src/Runner/README.md`](../Runner/README.md)

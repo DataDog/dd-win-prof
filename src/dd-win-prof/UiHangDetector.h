@@ -46,6 +46,13 @@ class IUiHangDetectorRuntime {
   ) = 0;
 
   virtual std::chrono::nanoseconds GetHighPrecisionTimestamp() = 0;
+  // The target is running again before this returns, including on failure.
+  virtual bool CaptureThreadStack(
+      const std::shared_ptr<ThreadInfo>& thread,
+      uint64_t* frames,
+      uint16_t& count,
+      bool& truncated
+  );
 
  protected:
   ~IUiHangDetectorRuntime() = default;
@@ -140,7 +147,6 @@ class UiHangDetector : public IUiHangDetector {
   UiHangProvider* _pHangProvider = nullptr;
   IRumViewContextProvider* _pRumViewContextProvider = nullptr;
 
-  StackFrameCollector _stackFrameCollector;
   std::shared_ptr<ThreadInfo> _pThreadInfo = nullptr;
   bool _isHookInstalled;
   HANDLE _stopEvent;

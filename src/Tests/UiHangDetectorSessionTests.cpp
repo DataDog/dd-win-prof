@@ -231,8 +231,35 @@ class UiHangDetectorSessionTests : public ::testing::Test {
     }
 
     std::chrono::nanoseconds GetHighPrecisionTimestamp() override {
-      std::lock_guard<std::mutex> lock(_mutex);
-      return _now;
+      std::unique_lock lock(_mutex);
+      auto now = _now;
+      auto action = std::exchange(onTimestamp, nullptr);
+      lock.unlock();
+      if (action) action();
+      return now;
+    }
+
+    // Set between ticks, while the watchdog is parked.
+    std::function<void()> onTimestamp;
+    bool truncateStack = false;
+    size_t captures = 0;
+    bool CaptureThreadStack(
+        const std::shared_ptr<ThreadInfo>& thread,
+        uint64_t* frames,
+        uint16_t& count,
+        bool& truncated
+    ) override {
+      ++captures;
+      if (!truncateStack)
+        return IUiHangDetectorRuntime::CaptureThreadStack(
+            thread, frames, count, truncated
+        );
+      count = 3;
+      frames[0] = 0x4321;
+      frames[1] = 0x1234;
+      frames[2] = 0x9999;
+      truncated = true;
+      return true;
     }
 
    private:
@@ -362,6 +389,42 @@ TEST_F(UiHangDetectorSessionTests, ProbeCarriesSessionId) {
     EXPECT_EQ(post.wParam, 41u);
   }
   detector->Stop();
+}
+
+TEST_F(UiHangDetectorSessionTests, AcknowledgementBeforePublicationSkipsEpisode) {
+  SessionProviders providers;
+  auto detector = StartDetector(41, providers, 0ms);
+  _pThread->SetLastWaitSampleTimestamp(50ms);
+  _runtime.SetTime(200ms);
+  // The watchdog saw the probe pending, but has not committed its detection.
+  _runtime.onTimestamp = [&] { _runtime.Deliver(Probe(41)); };
+  _runtime.RunTick();
+  _runtime.RunTick();
+  EXPECT_EQ(_runtime.Posts().size(), 2u);
+  EXPECT_TRUE(providers.Drain().empty());
+  EXPECT_EQ(_runtime.captures, 0u);
+  EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);
+  EXPECT_EQ(_pThread->SetLastWaitSampleTimestamp(0ns), 50ms);
+  DetectHang(200ms);
+  EXPECT_EQ(providers.Drain().size(), 1u);
+}
+
+TEST_F(
+    UiHangDetectorSessionTests, RecoveredStackKeepsOrderedStartFramesAndTruncationMarker
+) {
+  SessionProviders providers;
+  auto detector = StartDetector(41, providers, 0ms);
+  _runtime.truncateStack = true;
+  DetectHang(0ms);
+  _runtime.SetTime(300ms);
+  _runtime.Deliver(Probe(41));
+  _runtime.RunTick();
+  auto samples = providers.Drain();
+  ASSERT_EQ(samples.size(), 2u);
+  EXPECT_EQ(_runtime.captures, 1u);
+  const std::array<uint64_t, 3> expected{0x4321, 0x1234, 0};
+  for (auto& sample : samples)
+    EXPECT_TRUE(std::ranges::equal(sample.GetFrames(), expected));
 }
 
 TEST_F(UiHangDetectorSessionTests, AcknowledgementNeedsWindowMessageAndSession) {

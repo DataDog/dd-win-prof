@@ -129,6 +129,20 @@ class StackSamplerLoopTests : public ::testing::Test {
   static void RunWalltimeIteration(StackSamplerLoop& loop) {
     loop.WalltimeProfilingIteration();
   }
+  static void CollectWaiting(
+      StackSamplerLoop& loop,
+      std::shared_ptr<ThreadInfo> thread,
+      std::chrono::nanoseconds timestamp
+  ) {
+    loop.CollectOneThreadSample(
+        thread,
+        timestamp,
+        10ms,
+        PROFILING_TYPE::WallTime,
+        kUserRequestWaitReason,
+        thread->GetCurrentHangId()
+    );
+  }
 
   // Simulates a Stop() committed while an iteration is about to run.
   static void RequestStop(StackSamplerLoop& loop) {
@@ -218,6 +232,44 @@ TEST_F(StackSamplerLoopTests, NewLoopSamplesAfterPreviousLoopIsDestroyed) {
   ASSERT_TRUE(WaitForSamples()) << "second loop did not sample";
   loop->Stop();
   EXPECT_FALSE(IsRunning(*loop));
+}
+
+TEST_F(
+    StackSamplerLoopTests, RecoveryBetweenTimestampAndHangSnapshotPreservesWaitBaseline
+) {
+  struct View final : IRumViewContextProvider, IViewVitalsAccumulator {
+    bool GetCurrentViewContext(RumViewContext& view) const override {
+      view = {"view", "view"};
+      return true;
+    }
+    bool AccumulateViewVitals(ViewVitalKind kind, int64_t value) override {
+      EXPECT_EQ(kind, ViewVitalKind::WaitTime);
+      waits.push_back(value);
+      return true;
+    }
+    std::vector<int64_t> waits;
+  } view;
+  StackSamplerLoop loop(
+      &_configuration, &_threadList, nullptr, &_wallTimeProvider, &view, &view
+  );
+  auto thread = _threadList.GetThread(_sampledThreadId);
+  thread->SetCurrentHangId(7);
+  thread->SetLastWaitSampleTimestamp(10ns);
+  const auto cpuBaseline = thread->GetLastWaitSampleTimestamp();
+  const auto wallTimestamp = 20ns;
+  // Both samplers started their observation before the hook acknowledged the probe.
+  thread->SetLastWaitSampleTimestamp(30ns);
+  thread->SetCurrentHangId(0);
+  thread->ResetWaitIfUnchanged(cpuBaseline);
+  CollectWaiting(loop, thread, wallTimestamp);
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 30ns);
+  CollectWaiting(loop, thread, 35ns);
+  std::vector<Sample> samples;
+  ASSERT_EQ(_wallTimeProvider.MoveSamples(samples), 2u);
+  auto offset = _wallTimeProvider.GetValueOffsets()[1];
+  EXPECT_EQ(samples[0].GetValues()[offset], 0);
+  EXPECT_EQ(samples[1].GetValues()[offset], 5);
+  EXPECT_EQ(view.waits, (std::vector<int64_t>{0, 5}));
 }
 
 TEST_F(StackSamplerLoopTests, StartAfterStopIsIgnored) {

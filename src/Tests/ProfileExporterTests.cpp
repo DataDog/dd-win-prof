@@ -26,6 +26,7 @@
 #include "../dd-win-prof/TagsHelper.h"
 #include "../dd-win-prof/ThreadInfo.h"
 #include "LocalHttpServer.h"
+#include "ProfileTestOutput.h"
 #include "pch.h"
 
 class ProfileExporterExportTests : public ::testing::Test {
@@ -64,7 +65,49 @@ class ProfileExporterExportTests : public ::testing::Test {
   std::unique_ptr<Configuration> config;
   std::vector<SampleValueType> sampleTypes;
   std::unique_ptr<ProfileExporter> exporter;
+
+  // Use one known millisecond for independent sessions, without racing the clock.
+  void ExportAt(ProfileExporter& exp, int64_t ms, bool final) {
+    exp.OnExportStart();
+    ASSERT_EQ(
+        exp.ExportCurrentProfile(final, ms - 1, ms), FinalExportStatus::NotExported
+    );
+    if (!final)
+      ASSERT_TRUE(exp.FinishExport(
+          std::chrono::system_clock::time_point(std::chrono::milliseconds(ms)), false
+      ));
+  }
+
+  void CheckStaleLabelErrors() {
+    auto stale = exporter->_sampleLabels;
+    ASSERT_TRUE(exporter->Export());  // reset invalidates the previous generation
+    auto labels = exporter->_sampleLabels;
+    uint64_t frame = 0x1234;
+    auto sample = std::make_shared<Sample>(
+        100ms, std::make_shared<ThreadInfo>(123, nullptr), &frame, 1
+    );
+    sample->SetHangId(123);
+    exporter->_sampleLabels.hangIdKeyId = stale.hangIdKeyId;
+    EXPECT_FALSE(exporter->Add(sample));
+    sample->SetUiHangSampleKind(UiHangSampleKind::Detected);
+    EXPECT_FALSE(exporter->Add(sample));
+    exporter->_sampleLabels = labels;
+    // Fail interning of the other half of the (thread id, hang id) pair too.
+    exporter->_sampleLabels.threadIdKeyId = stale.hangIdKeyId;
+    EXPECT_FALSE(exporter->Add(sample));
+    exporter->_sampleLabels = labels;
+    exporter->_sampleLabels.uiHangTrueLabelId = stale.uiHangTrueLabelId;
+    EXPECT_FALSE(exporter->Add(sample));
+    EXPECT_EQ(exporter->_samplesSinceExport, 0u);
+    exporter->_sampleLabels = labels;
+    EXPECT_TRUE(exporter->Add(sample));
+  }
 };
+
+TEST_F(ProfileExporterExportTests, RejectsSamplesWhenRequiredLabelsCannotBeInterned) {
+  ASSERT_TRUE(exporter->Initialize());
+  CheckStaleLabelErrors();
+}
 
 TEST_F(ProfileExporterExportTests, InitializationWithExportEnabled) {
   // Test that exporter initializes correctly with export enabled
@@ -857,6 +900,55 @@ TEST_F(ProfileExporterExportTests, FailedExporterCreationCanBeRetried) {
   ASSERT_EQ(requests.size(), 2u);
   EXPECT_EQ(Tag(requests[0].body, "profile_seq"), "0");
   EXPECT_EQ(Tag(requests[1].body, "profile_seq"), "1");
+}
+
+TEST_F(
+    ProfileExporterExportTests,
+    SameMillisecondDebugExportsKeepDistinctProfilesAndCompanions
+) {
+  debugOutputDirectory = fs::temp_directory_path() /
+                         std::format(
+                             "dd-win-prof-collision-{}-{}",
+                             ::GetCurrentProcessId(),
+                             std::chrono::steady_clock::now().time_since_epoch().count()
+                         );
+  ASSERT_TRUE(fs::create_directory(debugOutputDirectory));
+  config->SetProfilesOutputDirectory(debugOutputDirectory);
+  const auto base = (debugOutputDirectory / "profile_20231114T221320Z").string();
+  std::ofstream(base + ".zstd.pprof") << "historical";
+  std::ofstream(base + "_123_0000000000.rum-views.json") << "orphan";
+  BufferedRumRecords records;
+  for (int session = 0; session < 2; ++session) {
+    ProfileExporter exp(config.get(), sampleTypes, &records);
+    ASSERT_TRUE(exp.Initialize());
+    for (int flush = 0; flush < 2; ++flush) {
+      auto index = session * 2 + flush + 1;
+      auto sample = CreateTestSample();
+      sample->SetHangId(index);
+      ASSERT_TRUE(exp.Add(sample));
+      records.views = {{0, 1, std::format("view-{}", index), "view", {}}};
+      ExportAt(exp, 1700000000123, flush == 1);
+    }
+  }
+  auto read = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  EXPECT_EQ(read(base + ".zstd.pprof"), "historical");
+  EXPECT_EQ(read(base + "_123_0000000000.rum-views.json"), "orphan");
+  for (int index = 1; index <= 4; ++index) {
+    auto stem = std::format("{}_123_{:010}", base, index);
+    auto bytes = read(stem + ".zstd.pprof");
+    ASSERT_FALSE(bytes.empty());
+    EXPECT_NE(
+        read(stem + ".rum-views.json").find(std::format("view-{}", index)),
+        std::string::npos
+    );
+    WriteTestProfile(
+        std::format("disk-{}.pprof", index),
+        {reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}
+    );
+  }
 }
 
 TEST_F(ProfileExporterExportTests, FinalCallbackFailureIsReportedOnceAndSealsExporter) {

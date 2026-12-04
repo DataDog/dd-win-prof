@@ -17,7 +17,8 @@ class UiHangSerializationTests(unittest.TestCase):
             "UiHangProfileTest.HttpKeepsWaitAndHangCustomSlotsAcrossTwoFlushes:"
             "UiHangProfileTest.PartialEndpointsAcrossFlushesDoNotInventDurations:"
             "UiHangProfileTest.FourFlushesHaveOnlyOrdinarySamplesInTheMiddle:"
-            "UiHangProfileTest.OverlappingThreadsKeepIndependentLabels"
+            "UiHangProfileTest.OverlappingThreadsKeepIndependentLabels:"
+            "ProfileExporterExportTests.SameMillisecondDebugExportsKeepDistinctProfilesAndCompanions"
         )
 
     def samples(self, name):
@@ -106,6 +107,12 @@ class UiHangSerializationTests(unittest.TestCase):
     def test_http_values_survive_two_flushes(self):
         self.check_cycles("http")
 
+    def test_same_millisecond_disk_exports_decode_independently(self):
+        for i in range(1, 5):
+            profile = self.profiles[f"disk-{i}"]
+            self.assertEqual(len(profile.sample), 1)
+            self.assertEqual(extract_labels(profile)[0]["labels"]["hang id"], i)
+
     def test_hang_spans_two_and_four_profiles(self):
         for mode in ("http", "callback"):
             for count in (2, 4):
@@ -121,6 +128,9 @@ class UiHangSerializationTests(unittest.TestCase):
                             self.assertEqual(labels["hang id"], ID_BASE + 1)
                             total += sample.value[4]
                             if "UIHang" not in labels:
+                                self.assertEqual(labels["end_timestamp_ns"], 1_700_000_000_105_000_000 + i)
+                                self.assertEqual(labels["rum.view_id"], "ordinary-view")
+                                self.assertEqual(labels["trace endpoint"], "ordinary-view")
                                 ordinary.append(list(sample.value))
                                 continue
                             phase = labels["UIHang"]
