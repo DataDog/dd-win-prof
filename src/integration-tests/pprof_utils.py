@@ -84,6 +84,18 @@ def parse_pprof(path: str):
     return profile
 
 
+def location_frames(profile):
+    """Resolve profile-local location IDs into comparable frames (including unsymbolized IPs)."""
+    strings = profile.string_table
+    mappings = {m.id: (strings[m.filename], strings[m.build_id]) for m in profile.mapping}
+    functions = {f.id: (strings[f.name], strings[f.filename]) for f in profile.function}
+    return {
+        loc.id: (mappings.get(loc.mapping_id), loc.address,
+                 tuple((*functions[line.function_id], line.line) for line in loc.line))
+        for loc in profile.location
+    }
+
+
 def extract_labels(profile) -> list[dict]:
     """Extract per-sample string labels from a parsed profile.
 

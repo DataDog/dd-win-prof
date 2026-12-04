@@ -12,11 +12,14 @@ class UiHangProvider : public CollectorBase {
  public:
   UiHangProvider(SampleValueTypeProvider& valueTypeProvider);
 
-  inline void Add(Sample&& sample, std::chrono::nanoseconds hangDuration, bool hang) {
+  inline void Add(
+      Sample&& sample, std::chrono::nanoseconds hangDuration, bool hang, uint64_t hangId
+  ) {
     auto offsets = GetValueOffsets();
     sample.AddValue(hangDuration.count(), offsets[0]);
 
     // the "UIHang" label (true/false) is attached at export time in ProfileExporter
+    sample.SetHangId(hangId);
     sample.SetUiHangSampleKind(
         hang ? UiHangSampleKind::Detected : UiHangSampleKind::Recovered
     );

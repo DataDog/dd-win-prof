@@ -9,6 +9,7 @@
 #include "pch.h"
 
 // Compact per-sample marker used to attach the "UIHang" label at export time.
+// A nonzero hang ID also labels ordinary samples taken during the hang.
 // - None:      ordinary sample, no "UIHang" label is emitted
 // - Detected:  hang start sample, emitted with "UIHang=true"
 // - Recovered: hang end sample, emitted with "UIHang=false"
@@ -45,6 +46,9 @@ class Sample {
   void SetRumViewContext(RumViewContext&& ctx) { _rumViewContext = std::move(ctx); }
   const RumViewContext& GetRumViewContext() const { return _rumViewContext; }
 
+  uint64_t GetHangId() const { return _hangId; }
+  void SetHangId(uint64_t id) { _hangId = id; }
+
   void SetUiHangSampleKind(UiHangSampleKind kind) { _uiHangSampleKind = kind; }
   UiHangSampleKind GetUiHangSampleKind() const { return _uiHangSampleKind; }
 
@@ -54,5 +58,6 @@ class Sample {
   std::vector<int64_t> _values;
   std::shared_ptr<ThreadInfo> _threadInfo;
   RumViewContext _rumViewContext;
+  uint64_t _hangId{0};
   UiHangSampleKind _uiHangSampleKind{UiHangSampleKind::None};
 };

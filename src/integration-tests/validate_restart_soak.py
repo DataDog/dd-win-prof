@@ -8,7 +8,7 @@ Each session is stopped during a detected hang, and every session but the first
 starts while the UI thread is still blocked, with a stale probe of the previous
 session queued before a Sleep hang. For each session, on the UIApp_Main thread:
 
-  * UIHang samples alternate true/false and end with a true: the hang active at
+  * UIHang samples pair by (thread id, hang id) and end with a true: the hang active at
     Stop gets no end sample (a missing start sample for it is tolerated and
     counted, see PROF-16968);
   * from the second session: the first hang starts before the block is
@@ -27,10 +27,11 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from validate_ui_hangs import UI_THREAD_NAME, ValidationError, _load_all_samples  # noqa: E402
+from validate_ui_hangs import (UI_THREAD_NAME, ValidationError, _load_all_samples,
+                               check_labeled_sample, hang_key, pair_events)
 
 
-def validate_session(pprof_dir, row):
+def validate_session(pprof_dir, row, previous_ids):
     session = int(row["session"])
     samples, _ = _load_all_samples(pprof_dir)
     ui_samples = [
@@ -38,23 +39,43 @@ def validate_session(pprof_dir, row):
         if s.label("thread_name") == UI_THREAD_NAME and s.timestamp_ns is not None
     ]
     events = sorted(
-        (s for s in ui_samples if s.label("UIHang") in ("true", "false")),
+        (s for s in ui_samples if s.label("UIHang") is not None),
         key=lambda s: s.timestamp_ns,
     )
-    observed = [s.label("UIHang") for s in events]
-    pairs, active = divmod(len(observed), 2)
-    # Session 1 may have no hang at all if the start sample of its only hang is missing.
-    if (not observed and session != 1) or (
-        observed != ["true", "false"] * pairs + ["true"] * active
-    ):
-        raise ValidationError(
-            f"session {session}: expected alternating hangs, got {observed}"
-        )
+    pairs, active = pair_events(events, allow_final_start=True)
+    if session != 1 and not pairs:
+        raise ValidationError(f"session {session}: missing completed hang")
+    episodes = {hang_key(start): (start, end) for start, end in pairs}
+    if active:
+        episodes[hang_key(active)] = active, None
+    missing_start = None
+    ids = set()
+    for sample in samples:
+        if "hang id" not in sample.labels and sample.label("UIHang") is None:
+            continue
+        key = hang_key(sample)
+        if sample.label("thread_name") != UI_THREAD_NAME or sample.timestamp_ns is None:
+            raise ValidationError(f"session {session}: misplaced hang label")
+        if sample.label("UIHang") is None:
+            if key in episodes:
+                # The soak uses the same 5 ms sampling period as the UI hang harness.
+                check_labeled_sample(sample, *episodes[key], 10_000_000)
+            else:
+                # Only the last (stopped) hang can have no endpoint at all.
+                if (active or missing_start not in (None, key)
+                        or sample.timestamp_ns < int(row["block_ns"])
+                        or sample.values["wait-time"] or sample.values["ui-hang-time"]):
+                    raise ValidationError(f"session {session}: unknown hang id {key}")
+                missing_start = key
+        ids.add(key[1])
+    if ids and previous_ids and min(ids) <= max(previous_ids):
+        raise ValidationError(f"session {session}: hang IDs did not advance across restart")
+    previous_ids.update(ids)
     # A hang that started before the block can end after it was posted, if the UI
     # thread removes a probe before the block message.
     if any(
         start.timestamp_ns >= int(row["block_ns"])
-        for start, _ in zip(events[0::2], events[1::2])
+        for start, _ in pairs
     ):
         raise ValidationError(
             f"session {session}: the hang active at Stop has an end sample"
@@ -70,7 +91,7 @@ def validate_session(pprof_dir, row):
     sleep_end_ns = int(row["sleep_end_ns"])
     if not 0 < release_ns < sleep_end_ns:
         raise ValidationError(f"session {session}: the Sleep hang did not end in time")
-    first_hang = events[0]
+    first_hang, first_end = pairs[0]
     # A start sample is emitted at detection, which a slow watchdog start can push
     # past the release: its ui-hang-time goes back to when the hang started.
     if not first_hang.timestamp_ns - first_hang.values["ui-hang-time"] < release_ns:
@@ -78,12 +99,13 @@ def validate_session(pprof_dir, row):
             f"session {session}: the hang left by the previous session did not "
             f"start before its release"
         )
-    if len(events) < 2 or events[1].timestamp_ns < sleep_end_ns:
+    if first_end.timestamp_ns < sleep_end_ns:
         raise ValidationError(
             f"session {session}: a probe of the previous session ended the hang"
         )
     if not any(
         s.label("UIHang") is None
+        and "hang id" not in s.labels
         and s.values.get("wait-time", 0) > 0
         and s.timestamp_ns < first_hang.timestamp_ns
         for s in ui_samples
@@ -107,11 +129,12 @@ def main():
         if not rows:
             raise ValidationError("empty soak report")
         missed = []
+        previous_ids = set()
         for row in rows:
             session_dir = os.path.join(
                 args.pprof_dir, f"session_{int(row['session']):04d}"
             )
-            if validate_session(session_dir, row):
+            if validate_session(session_dir, row, previous_ids):
                 missed.append(row["session"])
     except ValidationError as err:
         print(f"FAILED: {err}", file=sys.stderr)

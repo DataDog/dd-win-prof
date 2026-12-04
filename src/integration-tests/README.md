@@ -4,6 +4,11 @@ End-to-end integration tests that run the **Runner** executable and validate the
 
 Unlike the unit tests in `src/Tests/` (C++ / Google Test), these tests exercise the full profiling pipeline: profiler setup, sample collection, export, and file output. A Python helper decompresses current Zstd pprof files and historical LZ4 files. New debug files use the `.zstd.pprof` suffix. Historical files may use `.lz4.pprof`; detect compression from the bytes, not the filename.
 
+Debug filenames sort by UTC export time, millisecond and collision index. Each
+export gets a new file, even when a periodic and final export share a timestamp.
+Its `.rum-views.json` companion, if present, shares the stem before `.zstd.pprof`.
+The readers also accept historical second-resolution filenames.
+
 ## Prerequisites
 
 - **Runner.exe** built (Debug or Release) -- see [`src/Runner/README.md`](../Runner/README.md)
@@ -54,12 +59,16 @@ Uses a dummy URL so no network access or API key is needed. **This is what CI ru
 Exercises the UI hang detector via **UIApp** in headless automation mode. For
 each hang kind (Sleep, Wait, CPU) it launches `UIApp.exe`, waits for it to
 finish, and validates the pprof with `validate_ui_hangs.py`: `UIHang=true/false`
-pairs exist on `UIApp_Main` with the expected reason stack and durations, and no
+pairs match by numeric `(thread id, hang id)` on `UIApp_Main`. Recovery reuses
+the detected stack (including the expected blocking frame) and RUM view. No
 ordinary wait sample overlaps a detected hang. Hang endpoints carry only
 `ui-hang-time` / `nanoseconds`, with zero CPU/wall/wait values; ordinary samples
 carry zero hang duration. Detection and recovery contribute disjoint durations,
-not two copies of the full freeze. Ordinary wall sampling continues during hangs,
-and CPU sampling remains enabled for the CPU case. A dedicated lifecycle case also
+not two copies of the full freeze. Only ordinary samples labeled with that hang's
+ID count toward its wall-time coverage and CPU attribution (for the CPU case).
+One 3500 ms Sleep uses `DD_PROFILING_UPLOAD_PERIOD=1`: at least one intermediate
+file must have labeled ordinary samples and no endpoint for that hang.
+A dedicated lifecycle case also
 runs two start/monitor/stop sessions in the same process and verifies that stop
 without start, monitor outside a running session, and repeated start are
 rejected. Each session uses a distinct synthetic RUM view, and the validator
@@ -95,9 +104,10 @@ build/src/UIApp/Debug/UIApp.exe --auto-hang all --hang-duration-ms 1500 `
 Runs `UIApp.exe --soak-sessions`: many Start -> MonitorWindowHangs -> Stop
 sessions on the same window. Each Stop happens during a detected hang, and the
 next session starts while the UI thread is still blocked, with the previous
-session's probe still queued. `validate_restart_soak.py` checks that the hang
-active at Stop gets no end sample, that the stale probe does not end the next
-session's hang, and that the next session emits wait samples before its first
+session's probe still queued. `validate_restart_soak.py` pairs endpoints by
+thread and hang ID and checks that IDs advance across sessions. The hang
+active at Stop gets no end sample, the stale probe does not end the next
+session's hang, and the next session emits unlabeled wait samples before its first
 hang (no hang marker carried over). A session whose hang active at Stop got no
 start sample is tolerated and counted in the output
 ([PROF-16968](https://datadoghq.atlassian.net/browse/PROF-16968)).
@@ -150,8 +160,8 @@ Validates everything in the local test **plus** that the profile was successfull
 |--------|----------|-------------------|
 | `test_rum_scenario.ps1` | Runner scenario 5 (local) | Log messages; pprof samples carry expected `rum.view_id` / `trace endpoint` labels; samples without RUM labels exist during "no active view" gaps; `.rum-views.json` files contain view and session records with valid timestamps and durations |
 | `test_rum_scenario_send.ps1` | Runner scenario 5 (with send) | Everything above **plus** successful profile upload to the backend (HTTP 200, no send errors) |
-| `test_ui_hangs.ps1` | UIApp Sleep / Wait / CPU hangs and profiler restart (local) | Per kind: UIApp exits cleanly, final export logged, and `UIHang=true/false` pairs on `UIApp_Main` have the expected reason stack, `ui-hang-time > 0`, zero CPU/wall/wait values, ordered timestamps, no ordinary wait overlapping a detected hang, and (CPU) positive `cpu-time` during the hang. The lifecycle case verifies invalid API calls and one hang pair in each of two session-specific RUM views. |
-| `test_restart_soak.ps1` | UIApp repeated sessions on one window (local) | Stop during an active hang is bounded and emits no end sample, a stale probe does not end the next session's hang, no hang marker carries over, and no sustained thread, handle or private memory growth after warm-up |
+| `test_ui_hangs.ps1` | Sleep / Wait / CPU, multi-export Sleep, and two sessions | Matching IDs, identical endpoint stacks/views, disjoint durations, labeled ordinary CPU/wall coverage, wait suppression, an endpoint-free middle export and lifecycle checks |
+| `test_restart_soak.ps1` | Repeated sessions on one window | IDs advance without leaking across sessions, stop during a hang emits no end, stale probes cannot end the new hang, and thread/handle counts and private memory remain bounded |
 
 ## Regular regression tests
 
@@ -160,6 +170,10 @@ The provider vector, phase-context, callback/reset and HTTP tests in
 above checks the emitted five-column schema, values and per-phase isolation.
 Synthetic partial-flush tests do not simulate detector capture failure, an
 unresolved hang or the recovery-race clamp.
+`test_ui_hang_serialization.py` decodes callback and HTTP output for a hang
+spanning two and four exports. It checks ordered frame identities across files,
+exact numeric `hang id` values, endpoint-only `UIHang` and duration, and sample
+isolation for two overlapping synthetic threads and an unaffected third thread.
 
 `Tests.exe` (or `ctest --test-dir build/src/Tests -C Release --output-on-failure`) runs
 aggregator custom-type/reset/period, callback ownership/Zstd, and loopback HTTP
@@ -190,12 +204,12 @@ Python helper for reading historical LZ4 and current Zstd pprof files.
 python pprof_utils.py labels <file.zstd.pprof>
 ```
 
-Outputs a JSON array of samples with their resolved string labels:
+Outputs a JSON array of samples with resolved string and numeric labels:
 
 ```json
 [
-  { "labels": { "rum.view_id": "111...", "trace endpoint": "HomePage", "thread name": "..." } },
-  { "labels": { "thread name": "..." } }
+  { "labels": { "rum.view_id": "111...", "trace endpoint": "HomePage", "thread_name": "UIApp_Main", "hang id": 3 } },
+  { "labels": { "thread_name": "Worker" } }
 ]
 ```
 

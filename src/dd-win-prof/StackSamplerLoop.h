@@ -67,7 +67,8 @@ class StackSamplerLoop : public IStackSamplerLoop {
       std::chrono::nanoseconds thisSampleTimestamp,
       std::chrono::nanoseconds duration,
       PROFILING_TYPE profilingType,
-      ULONG waitingReason
+      ULONG waitingReason,
+      uint64_t hangId
   );  // waitingReason is only used for WallTime samples
   std::chrono::nanoseconds ComputeWallTime(
       std::chrono::nanoseconds currentTimestampNs,

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <thread>
@@ -45,6 +46,13 @@ class IUiHangDetectorRuntime {
   ) = 0;
 
   virtual std::chrono::nanoseconds GetHighPrecisionTimestamp() = 0;
+  // The target is running again before this returns, including on failure.
+  virtual bool CaptureThreadStack(
+      const std::shared_ptr<ThreadInfo>& thread,
+      uint64_t* frames,
+      uint16_t& count,
+      bool& truncated
+  );
 
  protected:
   ~IUiHangDetectorRuntime() = default;
@@ -106,6 +114,8 @@ class UiHangDetector : public IUiHangDetector {
   void ProcessMessage(const MSG& message);
   void WatchdogLoop();
   bool PostProbeMessage();
+  bool CaptureHangContext();
+  void ClearHang();
   void AddHangSample(
       bool startHang,
       std::chrono::nanoseconds timestamp,
@@ -128,6 +138,7 @@ class UiHangDetector : public IUiHangDetector {
   // held by OnMessage() while it uses _instance, so clearing _instance also waits for a
   // notification being processed
   static std::mutex _instanceMutex;
+  inline static std::atomic<uint64_t> _lastHangId{0};
 
   IUiHangDetectorRuntime& _runtime;
   const uint64_t _sessionId;
@@ -136,7 +147,6 @@ class UiHangDetector : public IUiHangDetector {
   UiHangProvider* _pHangProvider = nullptr;
   IRumViewContextProvider* _pRumViewContextProvider = nullptr;
 
-  StackFrameCollector _stackFrameCollector;
   std::shared_ptr<ThreadInfo> _pThreadInfo = nullptr;
   bool _isHookInstalled;
   HANDLE _stopEvent;
@@ -151,6 +161,10 @@ class UiHangDetector : public IUiHangDetector {
 
   // read/write only by the watchdog thread (not touched by the hook)
   WatchdogState _state;
+  uint64_t _currentHangId{0};
+  std::array<uint64_t, MaxFrameCount> _hangFrames;
+  uint16_t _hangFrameCount{0};
+  RumViewContext _hangView;
 
   // timestamp when the probe message was processed
   std::atomic<std::chrono::nanoseconds> _processedProbeTimestamp;

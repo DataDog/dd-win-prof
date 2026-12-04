@@ -17,6 +17,8 @@ using namespace dd_win_prof;
 namespace {
 constexpr int64_t kStartNs = 1700000000000000000;
 constexpr int64_t kDetectionNs = kStartNs + 100000000;
+// Exercise the full integer wire type: a double cannot represent kIdBase + 1.
+constexpr uint64_t kIdBase = 1ULL << 53;
 
 struct CapturedProfile {
   uint32_t result;
@@ -79,7 +81,10 @@ class UiHangProfileTest : public ::testing::Test {
   }
 
   Sample MakeSample(int64_t timestamp, uint64_t address, const char* view) {
-    Sample sample(std::chrono::nanoseconds(timestamp), thread, &address, 1);
+    uint64_t frames[] = {address, 0x4567};
+    Sample sample(
+        std::chrono::nanoseconds(timestamp), thread, frames, std::size(frames)
+    );
     sample.SetRumViewContext({view, view});
     return sample;
   }
@@ -91,8 +96,15 @@ class UiHangProfileTest : public ::testing::Test {
     return std::make_shared<Sample>(std::move(samples[0]));
   }
 
-  std::shared_ptr<Sample> Ordinary(int cycle, bool isCpu) {
-    auto sample = MakeSample(kStartNs + cycle, 0x1234, "ordinary-view");
+  std::shared_ptr<Sample> Ordinary(
+      int cycle, bool isCpu, uint64_t id = 0, bool control = false
+  ) {
+    auto sample = MakeSample(
+        (id || control ? kDetectionNs + 5000000 : kStartNs) + cycle,
+        0x1234,
+        "ordinary-view"
+    );
+    sample.SetHangId(id ? kIdBase + id : 0);
     if (isCpu) {
       cpu.Add(std::move(sample), std::chrono::nanoseconds(1000000 * cycle));
       return Drain(cpu);
@@ -100,7 +112,7 @@ class UiHangProfileTest : public ::testing::Test {
     wall.Add(
         std::move(sample),
         std::chrono::nanoseconds(2000000 * cycle),
-        std::chrono::nanoseconds(3000000 * cycle),
+        std::chrono::nanoseconds(id ? 0 : 3000000 * cycle),
         0
     );
     return Drain(wall);
@@ -109,13 +121,14 @@ class UiHangProfileTest : public ::testing::Test {
   std::shared_ptr<Sample> Endpoint(int cycle, bool detected) {
     auto sample = MakeSample(
         (detected ? kDetectionNs : kDetectionNs + 1410000000LL * cycle) + cycle,
-        detected ? 0x2345 : 0x3456,
-        detected ? "detected-view" : "recovered-view"
+        0x2345,
+        "detected-view"
     );
     hang.Add(
         std::move(sample),
         std::chrono::nanoseconds((detected ? 32000000 : 1410000000LL) * cycle),
-        detected
+        detected,
+        kIdBase + cycle
     );
     return Drain(hang);
   }
@@ -133,6 +146,52 @@ class UiHangProfileTest : public ::testing::Test {
     ASSERT_TRUE(exporter.Add(Endpoint(cycle, true)));
     ASSERT_TRUE(exporter.Add(Ordinary(cycle, false)));
     ASSERT_TRUE(exporter.Add(Endpoint(cycle, false)));
+  }
+
+  void ExportSpanningHang(size_t count, bool http) {
+    LocalHttpServer server;
+    ScopedEnvironment agent("DD_TRACE_AGENT_URL", server.Url());
+    ScopedEnvironment pipe("DD_TRACE_PIPE_NAME", "");
+    Configuration config;
+    config.SetApiKey("");
+    config.SetProfilesOutputDirectory({});
+    config.SetExportEnabled(http);
+    std::vector<CapturedProfile> profiles;
+    ProfileExporter exporter(
+        &config,
+        registry.GetValueTypes(),
+        nullptr,
+        http ? nullptr : CaptureProfile,
+        &profiles
+    );
+    ASSERT_TRUE(exporter.Initialize());
+    for (size_t i = 0; i < count; ++i) {
+      if (i == 0) ASSERT_TRUE(exporter.Add(Endpoint(1, true)));
+      ASSERT_TRUE(exporter.Add(Ordinary(static_cast<int>(i + 1), true, 1)));
+      ASSERT_TRUE(exporter.Add(Ordinary(static_cast<int>(i + 1), false, 1)));
+      if (i + 1 == count) {
+        ASSERT_TRUE(exporter.Add(Endpoint(1, false)));
+        ASSERT_EQ(exporter.ExportFinal(), FinalExportStatus::Delivered);
+      } else {
+        ASSERT_TRUE(exporter.Export());
+      }
+    }
+    exporter.Cleanup();
+    const auto requests = server.Requests();
+    EXPECT_TRUE(server.Error().empty()) << server.Error();
+    ASSERT_EQ(http ? requests.size() : profiles.size(), count);
+    for (size_t i = 0; i < count; ++i) {
+      auto name = std::string(http ? "http-span-" : "callback-span-") +
+                  std::to_string(count) + "-" + std::to_string(i + 1) + ".pprof";
+      if (http) {
+        WriteHttpTestProfile(name, requests[i].body);
+      } else {
+        EXPECT_EQ(profiles[i].result, 0u);
+        EXPECT_EQ(profiles[i].isLast, i + 1 == count);
+        EXPECT_FALSE(profiles[i].pprof.empty());
+        WriteTestProfile(name, profiles[i].pprof);
+      }
+    }
   }
 };
 
@@ -155,9 +214,9 @@ TEST_F(UiHangProfileTest, ProvidersKeepFullVectorsAndPhaseContextWhenInterleaved
     EXPECT_EQ(
         recovered->GetTimestamp().count(), kDetectionNs + 1410000000LL * cycle + cycle
     );
-    EXPECT_EQ(recovered->GetFrames()[0], 0x3456);
+    EXPECT_EQ(recovered->GetFrames()[0], 0x2345);
     EXPECT_EQ(recovered->GetThreadInfo(), thread);
-    EXPECT_EQ(recovered->GetRumViewContext().view_id, "recovered-view");
+    EXPECT_EQ(recovered->GetRumViewContext().view_id, "detected-view");
   }
   std::vector<Sample> empty;
   EXPECT_EQ(hang.MoveSamples(empty), 0u);
@@ -194,6 +253,14 @@ TEST_F(UiHangProfileTest, CallbackKeepsWaitAndHangCustomSlotsAcrossTwoFlushes) {
 }
 
 TEST_F(UiHangProfileTest, PartialEndpointsAcrossFlushesDoNotInventDurations) {
+  for (bool http : {false, true}) ExportSpanningHang(2, http);
+}
+
+TEST_F(UiHangProfileTest, FourFlushesHaveOnlyOrdinarySamplesInTheMiddle) {
+  for (bool http : {false, true}) ExportSpanningHang(4, http);
+}
+
+TEST_F(UiHangProfileTest, OverlappingThreadsKeepIndependentLabels) {
   Configuration config;
   config.ResetToDefaults();
   config.SetExportEnabled(false);
@@ -202,20 +269,29 @@ TEST_F(UiHangProfileTest, PartialEndpointsAcrossFlushesDoNotInventDurations) {
       &config, registry.GetValueTypes(), nullptr, CaptureProfile, &profiles
   );
   ASSERT_TRUE(exporter.Initialize());
+  auto a = std::make_shared<ThreadInfo>(101, nullptr);
+  auto b = std::make_shared<ThreadInfo>(102, nullptr);
+  auto control = std::make_shared<ThreadInfo>(103, nullptr);
+  thread = a;
   ASSERT_TRUE(exporter.Add(Endpoint(1, true)));
-  ASSERT_TRUE(exporter.Export());
-  ASSERT_TRUE(exporter.Add(Ordinary(1, false)));
-  ASSERT_TRUE(exporter.Export());
+  thread = b;
+  ASSERT_TRUE(exporter.Add(Endpoint(2, true)));
+  for (bool cpuSample : {false, true}) {
+    thread = a;
+    ASSERT_TRUE(exporter.Add(Ordinary(1, cpuSample, 1)));
+    thread = b;
+    ASSERT_TRUE(exporter.Add(Ordinary(2, cpuSample, 2)));
+    thread = control;
+    ASSERT_TRUE(exporter.Add(Ordinary(1, cpuSample, 0, true)));
+  }
+  thread = a;
   ASSERT_TRUE(exporter.Add(Endpoint(1, false)));
+  thread = b;
+  ASSERT_TRUE(exporter.Add(Endpoint(2, false)));
   ASSERT_EQ(exporter.ExportFinal(), FinalExportStatus::Delivered);
   exporter.Cleanup();
-  ASSERT_EQ(profiles.size(), 3u);
-  for (size_t i = 0; i < profiles.size(); ++i) {
-    EXPECT_EQ(profiles[i].result, 0u);
-    EXPECT_EQ(profiles[i].isLast, i == profiles.size() - 1);
-    EXPECT_FALSE(profiles[i].pprof.empty());
-    WriteTestProfile("partial-" + std::to_string(i + 1) + ".pprof", profiles[i].pprof);
-  }
+  ASSERT_EQ(profiles.size(), 1u);
+  WriteTestProfile("overlap.pprof", profiles[0].pprof);
 }
 
 TEST_F(UiHangProfileTest, HttpKeepsWaitAndHangCustomSlotsAcrossTwoFlushes) {
