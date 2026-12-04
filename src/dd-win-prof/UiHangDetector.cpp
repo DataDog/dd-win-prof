@@ -316,7 +316,7 @@ void UiHangDetector::Deactivate() noexcept {
     } catch (...) {
       WarnNoexcept("Failed to reset the wait timestamp of the UI thread.");
     }
-    _pThreadInfo->SetCurrentHangId(0);
+    ClearHang();
   }
 
   if (_stopEvent != nullptr) {
@@ -345,29 +345,31 @@ void UiHangDetector::Stop() noexcept {
   _pRumViewContextProvider = nullptr;
 }
 
-void UiHangDetector::AddHangSample(
-    bool startHang,
-    std::chrono::nanoseconds timestamp,
-    std::chrono::nanoseconds duration
-) {
-  // get the callstack of the hang thread
+void UiHangDetector::ClearHang() {
+  _pThreadInfo->SetCurrentHangId(0);
+  _hangFrameCount = 0;
+  _hangView = {};
+}
+
+bool UiHangDetector::CaptureHangContext() {
   StackFrameCollector::CheckLoaderFlags();
   CONTEXT seedContext;
+  auto frames = _hangFrames.data();
+  const auto handle = _pThreadInfo->GetOsThreadHandle();
   if (!_stackFrameCollector.TrySuspendThread(_pThreadInfo, seedContext)) {
-    return;
+    return false;
   }
 
   bool isTruncated = false;
-  uint64_t frames[MaxFrameCount];
   uint16_t framesCount = MaxFrameCount;
   bool isStackCaptured = _stackFrameCollector.CaptureStack(
-      _pThreadInfo->GetOsThreadHandle(), seedContext, frames, framesCount, isTruncated
+      handle, seedContext, frames, framesCount, isTruncated
   );
   // resume the thread before doing any allocation that could cause a deadlock
-  ::ResumeThread(_pThreadInfo->GetOsThreadHandle());
+  ::ResumeThread(handle);
 
-  if (!isStackCaptured) {
-    return;
+  if (!isStackCaptured || framesCount == 0) {
+    return false;
   }
 
   // set a null address for the last frame in case of truncated stack
@@ -375,15 +377,26 @@ void UiHangDetector::AddHangSample(
     frames[framesCount - 1] = 0;
   }
 
-  // Snapshot the current RUM view context (shared-lock, fast copy)
-  RumViewContext rumView;
-  bool hasRumView = _pRumViewContextProvider->GetCurrentViewContext(rumView);
-
-  // create the sample
-  Sample sample = Sample(timestamp, _pThreadInfo, frames, framesCount);
-  if (hasRumView) {
-    sample.SetRumViewContext(std::move(rumView));
+  _hangFrameCount = framesCount;
+  if (!_pRumViewContextProvider->GetCurrentViewContext(_hangView)) {
+    _hangView = {};
   }
+  return true;
+}
+
+void UiHangDetector::AddHangSample(
+    bool startHang,
+    std::chrono::nanoseconds timestamp,
+    std::chrono::nanoseconds duration
+) {
+  // Normally both endpoints use the start context. If capture failed at detection,
+  // recovery gets one fresh attempt, still using the same episode ID.
+  if (_hangFrameCount == 0 && !CaptureHangContext()) {
+    Log::Debug("UI hang ", startHang ? "start" : "end", " stack capture failed");
+    return;
+  }
+  Sample sample(timestamp, _pThreadInfo, _hangFrames.data(), _hangFrameCount);
+  sample.SetRumViewContext(RumViewContext(_hangView));
   _pHangProvider->Add(
       std::move(sample), duration, startHang, _pThreadInfo->GetCurrentHangId()
   );
@@ -517,7 +530,7 @@ void UiHangDetector::WatchdogLoop() {
         _pThreadInfo->SetLastWaitSampleTimestamp(timestamp);
 
         // Wait samples are allowed again after a hang
-        _pThreadInfo->SetCurrentHangId(0);
+        ClearHang();
 
         // post a new probe message to continue monitoring the UI thread responsiveness
         PostProbeMessage();

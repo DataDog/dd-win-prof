@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <thread>
@@ -106,6 +107,8 @@ class UiHangDetector : public IUiHangDetector {
   void ProcessMessage(const MSG& message);
   void WatchdogLoop();
   bool PostProbeMessage();
+  bool CaptureHangContext();
+  void ClearHang();
   void AddHangSample(
       bool startHang,
       std::chrono::nanoseconds timestamp,
@@ -152,6 +155,9 @@ class UiHangDetector : public IUiHangDetector {
 
   // read/write only by the watchdog thread (not touched by the hook)
   WatchdogState _state;
+  std::array<uint64_t, MaxFrameCount> _hangFrames;
+  uint16_t _hangFrameCount{0};
+  RumViewContext _hangView;
 
   // timestamp when the probe message was processed
   std::atomic<std::chrono::nanoseconds> _processedProbeTimestamp;
