@@ -155,6 +155,7 @@ class UiHangDetector : public IUiHangDetector {
 
   // read/write only by the watchdog thread (not touched by the hook)
   WatchdogState _state;
+  uint64_t _currentHangId{0};
   std::array<uint64_t, MaxFrameCount> _hangFrames;
   uint16_t _hangFrameCount{0};
   RumViewContext _hangView;

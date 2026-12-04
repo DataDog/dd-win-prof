@@ -313,6 +313,9 @@ class UiHangDetectorSessionTests : public ::testing::Test {
   // the hang marker is cleared and the session's references are released
   void ExpectSessionCleared(const UiHangDetector& detector) {
     EXPECT_FALSE(_pThread->IsHangDetected());
+    EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);
+    EXPECT_EQ(detector._hangFrameCount, 0u);
+    EXPECT_TRUE(detector._hangView.view_id.empty());
     EXPECT_EQ(detector._pThreadInfo, nullptr);
     EXPECT_EQ(detector._pHangProvider, nullptr);
     EXPECT_EQ(UiHangDetector::_instance.load(), nullptr);
@@ -413,10 +416,19 @@ TEST_F(UiHangDetectorSessionTests, HangRecoveredBeforeStopEndsOnce) {
   SessionProviders providers;
   auto detector = StartDetector(41, providers, 0ms);
   DetectHang(0ms);
+  const auto id = _pThread->GetCurrentHangId();
+  _rumView.Set("changed-during-hang");
 
+  // Recovery must still succeed when a fresh stack walk is unavailable.
+  auto saved = StackFrameCollector::GetLoaderFlagsState();
+  StackFrameCollector::SetLoaderFlagsState(
+      StackFrameCollector::LoaderFlagsState::Mismatch
+  );
   _runtime.SetTime(300ms);
   _runtime.Deliver(Probe(41));
+  EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);  // before the watchdog's next tick
   _runtime.RunTick();
+  StackFrameCollector::SetLoaderFlagsState(saved);
   EXPECT_FALSE(_pThread->IsHangDetected());
   _runtime.SetTime(500ms);
   detector->Stop();
@@ -425,9 +437,51 @@ TEST_F(UiHangDetectorSessionTests, HangRecoveredBeforeStopEndsOnce) {
   ASSERT_EQ(samples.size(), 2u);
   ExpectSample(samples[0], UiHangSampleKind::Detected, 200ms, 200ms);
   ExpectSample(samples[1], UiHangSampleKind::Recovered, 300ms, 100ms);
+  EXPECT_EQ(samples[0].GetHangId(), id);
+  EXPECT_EQ(samples[1].GetHangId(), id);
+  EXPECT_TRUE(std::ranges::equal(samples[0].GetFrames(), samples[1].GetFrames()));
+  EXPECT_EQ(
+      samples[0].GetRumViewContext().view_name, samples[1].GetRumViewContext().view_name
+  );
   // Stop leaves the wait timestamp set by the recovery
   EXPECT_EQ(_pThread->SetLastWaitSampleTimestamp(0ns), 300ms);
   ExpectSessionCleared(*detector);
+}
+
+TEST_F(UiHangDetectorSessionTests, FailedSecondStartUsesFreshRecoveryContext) {
+  SessionProviders providers;
+  auto detector = StartDetector(41, providers, 0ms);
+  DetectHang(0ms);
+  auto firstId = _pThread->GetCurrentHangId();
+  _runtime.SetTime(300ms);
+  _runtime.Deliver(Probe(41));
+  _runtime.RunTick();
+  ASSERT_EQ(providers.Drain().size(), 2u);
+
+  // An unsafe unwind at detection must not resurrect the first episode's context.
+  auto saved = StackFrameCollector::GetLoaderFlagsState();
+  StackFrameCollector::SetLoaderFlagsState(
+      StackFrameCollector::LoaderFlagsState::Mismatch
+  );
+  DetectHang(300ms);
+  StackFrameCollector::SetLoaderFlagsState(saved);
+  auto id = _pThread->GetCurrentHangId();
+  EXPECT_GT(id, firstId);
+  EXPECT_TRUE(providers.Drain().empty());
+  _rumView.Set("fresh-view");
+  _runtime.SetTime(600ms);
+  _runtime.Deliver(Probe(41));
+  _runtime.RunTick();
+
+  auto samples = providers.Drain();
+  ASSERT_EQ(samples.size(), 1u);
+  EXPECT_EQ(samples[0].GetUiHangSampleKind(), UiHangSampleKind::Recovered);
+  EXPECT_EQ(samples[0].GetHangId(), id);
+  EXPECT_EQ(samples[0].GetRumViewContext().view_id, "fresh-view");
+  EXPECT_FALSE(samples[0].GetFrames().empty());
+  EXPECT_EQ(samples[0].GetTimestamp(), 600ms);
+  EXPECT_EQ(samples[0].GetValues()[0], std::chrono::nanoseconds(100ms).count());
+  EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);
 }
 
 TEST_F(UiHangDetectorSessionTests, HangActiveAtStopClearsMarkerWithoutEndSample) {
@@ -460,6 +514,7 @@ TEST_F(UiHangDetectorSessionTests, HangActiveAtStopClearsMarkerWithoutEndSample)
 
 TEST_F(UiHangDetectorSessionTests, RepeatedSessionsOnSameWindowStayIndependent) {
   std::vector<std::unique_ptr<SessionProviders>> sessions;
+  uint64_t previousId = 0;
   for (uint64_t sessionId = 1; sessionId <= 3; ++sessionId) {
     auto base = std::chrono::milliseconds(1000 * sessionId);
     sessions.push_back(std::make_unique<SessionProviders>());
@@ -472,6 +527,9 @@ TEST_F(UiHangDetectorSessionTests, RepeatedSessionsOnSameWindowStayIndependent) 
     }
     EXPECT_FALSE(IsProbeObserved(*detector));
     DetectHang(base);
+    const auto id = _pThread->GetCurrentHangId();
+    EXPECT_GT(id, previousId);
+    previousId = id;
     _runtime.SetTime(base + 500ms);
     detector->Stop();
     ExpectSessionCleared(*detector);
@@ -481,6 +539,7 @@ TEST_F(UiHangDetectorSessionTests, RepeatedSessionsOnSameWindowStayIndependent) 
     std::vector<Sample> samples = providers.Drain();
     ASSERT_EQ(samples.size(), 1u);
     ExpectSample(samples[0], UiHangSampleKind::Detected, base + 200ms, 200ms);
+    EXPECT_EQ(samples[0].GetHangId(), id);
     for (auto& session : sessions) {
       EXPECT_TRUE(session->Drain().empty());
     }

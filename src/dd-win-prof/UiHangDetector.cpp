@@ -347,6 +347,7 @@ void UiHangDetector::Stop() noexcept {
 
 void UiHangDetector::ClearHang() {
   _pThreadInfo->SetCurrentHangId(0);
+  _currentHangId = 0;
   _hangFrameCount = 0;
   _hangView = {};
 }
@@ -397,9 +398,7 @@ void UiHangDetector::AddHangSample(
   }
   Sample sample(timestamp, _pThreadInfo, _hangFrames.data(), _hangFrameCount);
   sample.SetRumViewContext(RumViewContext(_hangView));
-  _pHangProvider->Add(
-      std::move(sample), duration, startHang, _pThreadInfo->GetCurrentHangId()
-  );
+  _pHangProvider->Add(std::move(sample), duration, startHang, _currentHangId);
 
   Log::Debug(
       "UI hang ",
@@ -420,7 +419,12 @@ void UiHangDetector::ProcessMessage(const MSG& message) {
       (message.wParam == static_cast<WPARAM>(_sessionId))) {
     auto now = _runtime.GetHighPrecisionTimestamp();
     _processedProbeTimestamp.store(now);
-
+    // The endpoint is timestamped here. Stop labeling and restart wait accounting
+    // at acknowledgement, not one watchdog tick later when the sample is emitted.
+    if (_pThreadInfo->IsHangDetected()) {
+      _pThreadInfo->SetLastWaitSampleTimestamp(now);
+      _pThreadInfo->SetCurrentHangId(0);
+    }
     _isProcessed.store(true);
   }
 }
@@ -501,7 +505,16 @@ void UiHangDetector::WatchdogLoop() {
           // from now on, we are in a hang state, so we don't want to generate Wait
           // samples for the hang duration, but we want to generate a sample for the
           // hang start
-          _pThreadInfo->SetCurrentHangId(++_lastHangId);
+          _currentHangId = ++_lastHangId;
+          {
+            // Serialize publication with the hook: an acknowledgement racing
+            // detection must not be followed by publishing a stale ID. Never
+            // hold the hook lock while suspending the UI thread.
+            std::lock_guard<std::mutex> lock(_instanceMutex);
+            if (!_isProcessed.load()) {
+              _pThreadInfo->SetCurrentHangId(_currentHangId);
+            }
+          }
 
           // we assume that the hang started AFTER the last non-hang check
           // --> it is overcounting at most of 1/2 tick
@@ -526,10 +539,8 @@ void UiHangDetector::WatchdogLoop() {
         }
         AddHangSample(false, timestamp, hangDuration);
 
-        // reset the last timestamp to avoid overcounting the next wait sample duration
-        _pThreadInfo->SetLastWaitSampleTimestamp(timestamp);
-
-        // Wait samples are allowed again after a hang
+        // The hook already cleared the sampled marker at timestamp. Retire the
+        // detector's copy only after emitting the matching recovery endpoint.
         ClearHang();
 
         // post a new probe message to continue monitoring the UI thread responsiveness

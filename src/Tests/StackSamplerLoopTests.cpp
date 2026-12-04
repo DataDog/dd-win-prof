@@ -6,9 +6,12 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <optional>
+#include <set>
 #include <thread>
 
+#include "../dd-win-prof/CpuTimeProvider.h"
 #include "../dd-win-prof/OsSpecificApi.h"
 #include "../dd-win-prof/StackSamplerLoop.h"
 #include "pch.h"
@@ -319,6 +322,69 @@ TEST_F(StackSamplerLoopTests, StartWithNothingToSampleSucceedsWithoutThread) {
   EXPECT_TRUE(loop->Start());
   EXPECT_FALSE(IsRunning(*loop));
   loop->Stop();
+}
+
+TEST_F(StackSamplerLoopTests, CpuAndWallSamplesKeepEachThreadsHangId) {
+  CpuTimeProvider cpu(_registry);
+  Sample::SetValuesCount(_registry.GetValueTypes().size());
+  std::atomic<bool> park{false};
+  std::vector<std::jthread> workers;
+  std::map<DWORD, uint64_t> expected;
+  for (uint64_t id : {21u, 22u, 0u}) {
+    workers.emplace_back([&](std::stop_token stop) {
+      while (!stop.stop_requested()) {
+        if (park.load(std::memory_order_relaxed)) {
+          ::WaitForSingleObject(_releaseEvent, 50);
+        }
+      }
+    });
+    auto handle = workers.back().native_handle();
+    auto tid = ::GetThreadId(handle);
+    HANDLE duplicate = nullptr;
+    ASSERT_TRUE(
+        ::DuplicateHandle(
+            ::GetCurrentProcess(),
+            handle,
+            ::GetCurrentProcess(),
+            &duplicate,
+            0,
+            FALSE,
+            DUPLICATE_SAME_ACCESS
+        )
+    );
+    _threadList.AddThread(tid, duplicate);
+    _threadList.GetThread(tid)->SetCurrentHangId(id);
+    expected[tid] = id;
+  }
+  _configuration.ResetToDefaults();
+  StackSamplerLoop loop(&_configuration, &_threadList, &cpu, &_wallTimeProvider);
+  auto check = [&](CollectorBase& provider, bool checkWait) {
+    std::set<DWORD> seen;
+    return WaitUntil([&] {
+      RunIteration(loop);
+      std::vector<Sample> samples;
+      provider.MoveSamples(samples);
+      for (auto& sample : samples) {
+        auto tid = sample.GetThreadInfo()->GetThreadId();
+        if (!expected.contains(tid)) continue;
+        EXPECT_EQ(sample.GetHangId(), expected.at(tid));
+        if (checkWait) {
+          auto wait = sample.GetValues()[_wallTimeProvider.GetValueOffsets()[1]];
+          if (expected.at(tid) != 0) {
+            EXPECT_EQ(wait, 0);
+          } else if (wait == 0) {
+            continue;  // the control thread hasn't parked yet
+          }
+        }
+        seen.insert(tid);
+      }
+      return seen.size() == expected.size();
+    });
+  };
+  EXPECT_TRUE(check(cpu, false));
+  DrainSamples();
+  park = true;
+  EXPECT_TRUE(check(_wallTimeProvider, true));
 }
 
 TEST_F(StackSamplerLoopTests, DestructionWithoutStartIsSafe) {
