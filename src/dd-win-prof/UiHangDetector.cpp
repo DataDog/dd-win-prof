@@ -316,7 +316,7 @@ void UiHangDetector::Deactivate() noexcept {
     } catch (...) {
       WarnNoexcept("Failed to reset the wait timestamp of the UI thread.");
     }
-    _pThreadInfo->SetHangDetected(false);
+    _pThreadInfo->SetCurrentHangId(0);
   }
 
   if (_stopEvent != nullptr) {
@@ -384,7 +384,9 @@ void UiHangDetector::AddHangSample(
   if (hasRumView) {
     sample.SetRumViewContext(std::move(rumView));
   }
-  _pHangProvider->Add(std::move(sample), duration, startHang);
+  _pHangProvider->Add(
+      std::move(sample), duration, startHang, _pThreadInfo->GetCurrentHangId()
+  );
 
   Log::Debug(
       "UI hang ",
@@ -486,7 +488,7 @@ void UiHangDetector::WatchdogLoop() {
           // from now on, we are in a hang state, so we don't want to generate Wait
           // samples for the hang duration, but we want to generate a sample for the
           // hang start
-          _pThreadInfo->SetHangDetected(true);
+          _pThreadInfo->SetCurrentHangId(++_lastHangId);
 
           // we assume that the hang started AFTER the last non-hang check
           // --> it is overcounting at most of 1/2 tick
@@ -515,7 +517,7 @@ void UiHangDetector::WatchdogLoop() {
         _pThreadInfo->SetLastWaitSampleTimestamp(timestamp);
 
         // Wait samples are allowed again after a hang
-        _pThreadInfo->SetHangDetected(false);
+        _pThreadInfo->SetCurrentHangId(0);
 
         // post a new probe message to continue monitoring the UI thread responsiveness
         PostProbeMessage();

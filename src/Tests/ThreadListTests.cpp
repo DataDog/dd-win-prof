@@ -417,7 +417,8 @@ TEST(ThreadListTests, ResetProfilingState_ClearsSessionStateAndIterators) {
   thread->SetLastWalltimeSampleTimestamp(123ns);
   thread->SetLastWaitSampleTimestamp(456ns);
   thread->SetCpuConsumption(std::chrono::milliseconds::max(), 789ns);
-  thread->SetHangDetected(true);
+  EXPECT_EQ(thread->SetCurrentHangId(31), 0u);
+  EXPECT_EQ(thread->SetCurrentHangId(32), 31u);
 
   uint32_t previousSessionIterator = threadList.CreateIterator();
   ASSERT_NE(threadList.LoopNext(previousSessionIterator), nullptr);

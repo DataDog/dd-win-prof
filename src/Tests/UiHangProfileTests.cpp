@@ -115,7 +115,8 @@ class UiHangProfileTest : public ::testing::Test {
     hang.Add(
         std::move(sample),
         std::chrono::nanoseconds((detected ? 32000000 : 1410000000LL) * cycle),
-        detected
+        detected,
+        cycle
     );
     return Drain(hang);
   }

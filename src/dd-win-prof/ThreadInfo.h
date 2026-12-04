@@ -46,12 +46,14 @@ class ThreadInfo {
     return _lastWaitSampleTimestamp.exchange(timestamp, std::memory_order_relaxed);
   }
 
-  inline bool IsHangDetected() const {
-    return _hangDetected.load(std::memory_order_acquire);
+  inline bool IsHangDetected() const { return GetCurrentHangId() != 0; }
+
+  inline uint64_t GetCurrentHangId() const {
+    return _currentHangId.load(std::memory_order_acquire);
   }
 
-  inline bool SetHangDetected(bool value) {
-    return _hangDetected.exchange(value, std::memory_order_acq_rel);
+  inline uint64_t SetCurrentHangId(uint64_t value) {
+    return _currentHangId.exchange(value, std::memory_order_acq_rel);
   }
 
   // Called between profiling sessions, after all sampler/watchdog threads have
@@ -62,7 +64,7 @@ class ThreadInfo {
     _cpuConsumption = cpuConsumption;
     _timestamp = 0ns;
     _lastWaitSampleTimestamp.store(0ns, std::memory_order_relaxed);
-    _hangDetected.store(false, std::memory_order_release);
+    _currentHangId.store(0, std::memory_order_release);
   }
 
   inline bool GetThreadName(std::string& name) {
@@ -104,7 +106,7 @@ class ThreadInfo {
 
   // set when a UI hang has been detected for this thread and reset once the
   // thread is responsive again
-  std::atomic<bool> _hangDetected{false};
+  std::atomic<uint64_t> _currentHangId{0};
 
   // thread name, if available
   bool _hasThreadName = false;

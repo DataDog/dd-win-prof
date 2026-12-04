@@ -204,7 +204,8 @@ void StackSamplerLoop::CpuProfilingIteration() {
               thisSampleTimestamp,
               cpuForSample,
               PROFILING_TYPE::CpuTime,
-              WAIT_REASON_NONE
+              WAIT_REASON_NONE,
+              pThreadInfo->GetCurrentHangId()
           );
 
           // don't scan more threads than nb logical cores
@@ -266,7 +267,8 @@ void StackSamplerLoop::WalltimeProfilingIteration() {
     // check if the thread is waiting and for which reason
     auto [isWaiting, waitReason, failure] =
         OsSpecificApi::IsWaiting(pThreadInfo->GetOsThreadHandle());
-    if (failure || !isWaiting || pThreadInfo->IsHangDetected()) {
+    const auto hangId = pThreadInfo->GetCurrentHangId();
+    if (failure || !isWaiting || hangId != 0) {
       //                                      ^-- during a hang, we don't want to emit
       // wait sample to avoid double counting the wait time (the hang is already counted
       // as wait time) but still emit a walltime sample
@@ -275,7 +277,12 @@ void StackSamplerLoop::WalltimeProfilingIteration() {
 
     // get callstack and create sample
     CollectOneThreadSample(
-        pThreadInfo, thisSampleTimestamp, duration, PROFILING_TYPE::WallTime, waitReason
+        pThreadInfo,
+        thisSampleTimestamp,
+        duration,
+        PROFILING_TYPE::WallTime,
+        waitReason,
+        hangId
     );
 
     pThreadInfo.reset();
@@ -289,7 +296,8 @@ void StackSamplerLoop::CollectOneThreadSample(
     std::chrono::nanoseconds thisSampleTimestamp,
     std::chrono::nanoseconds duration,
     PROFILING_TYPE profilingType,
-    ULONG waitingReason
+    ULONG waitingReason,
+    uint64_t hangId
 ) {
   StackFrameCollector::CheckLoaderFlags();
 
@@ -327,11 +335,12 @@ void StackSamplerLoop::CollectOneThreadSample(
     }
 
     // create a sample
+    Sample sample(thisSampleTimestamp, pThreadInfo, frames, framesCount);
+    sample.SetHangId(hangId);
+    if (hasRumView) {
+      sample.SetRumViewContext(std::move(rumView));
+    }
     if (profilingType == PROFILING_TYPE::CpuTime) {
-      Sample sample = Sample(thisSampleTimestamp, pThreadInfo, frames, framesCount);
-      if (hasRumView) {
-        sample.SetRumViewContext(std::move(rumView));
-      }
       _pCpuTimeProvider->Add(std::move(sample), duration);
 
       if (hasRumView && _pViewVitalsAccumulator != nullptr) {
@@ -357,10 +366,6 @@ void StackSamplerLoop::CollectOneThreadSample(
         }
       }
 
-      Sample sample = Sample(thisSampleTimestamp, pThreadInfo, frames, framesCount);
-      if (hasRumView) {
-        sample.SetRumViewContext(std::move(rumView));
-      }
       _pWallTimeProvider->Add(std::move(sample), duration, waitDuration, waitingReason);
 
       if (hasRumView && _pViewVitalsAccumulator != nullptr) {

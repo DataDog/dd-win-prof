@@ -228,8 +228,9 @@ class ProfileExporter : public IProfileExporter {
     ddog_prof_StringId threadNameKeyId;  // String ID for thread_name key
     ddog_prof_StringId rumViewIdKeyId;   // String ID for "rum.view_id" key
     ddog_prof_StringId traceEndpointKeyId;  // String ID for "trace endpoint" key
-    ddog_prof_LabelId uiHangTrueLabelId;    // Complete "UIHang=true" label
-    ddog_prof_LabelId uiHangFalseLabelId;   // Complete "UIHang=false" label
+    ddog_prof_StringId hangIdKeyId;
+    ddog_prof_LabelId uiHangTrueLabelId;   // Complete "UIHang=true" label
+    ddog_prof_LabelId uiHangFalseLabelId;  // Complete "UIHang=false" label
   };
 
   bool InternSampleLabels(SampleLabels& labels);
@@ -237,7 +238,8 @@ class ProfileExporter : public IProfileExporter {
       const SampleLabels& labels,
       std::shared_ptr<ThreadInfo> threadInfo,
       const RumViewContext& rumView,
-      UiHangSampleKind uiHangKind
+      UiHangSampleKind uiHangKind,
+      uint64_t hangId
   );
 
   // Debug file writing methods
@@ -284,6 +286,7 @@ class ProfileExporter : public IProfileExporter {
   static constexpr const char* LABEL_THREAD_NAME = "thread_name";
   static constexpr const char* LABEL_RUM_VIEW_ID = "rum.view_id";
   static constexpr const char* LABEL_TRACE_ENDPOINT = "trace endpoint";
+  static constexpr const char* LABEL_HANG_ID = "hang id";
   static constexpr const char* LABEL_UI_HANG = "UIHang";
   static constexpr const char* LABEL_UI_HANG_TRUE_VALUE = "true";
   static constexpr const char* LABEL_UI_HANG_FALSE_VALUE = "false";

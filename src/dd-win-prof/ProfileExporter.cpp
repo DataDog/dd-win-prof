@@ -353,8 +353,9 @@ bool ProfileExporter::Add(std::shared_ptr<Sample> const& sample) {
   const UiHangSampleKind uiHangKind = sample->GetUiHangSampleKind();
 
   // Create labelset for this sample (includes thread name and RUM labels if available)
-  ddog_prof_LabelSetId labelsetId =
-      CreateLabelSet(_sampleLabels, threadInfo, rumView, uiHangKind);
+  ddog_prof_LabelSetId labelsetId = CreateLabelSet(
+      _sampleLabels, threadInfo, rumView, uiHangKind, sample->GetHangId()
+  );
 
   // Add sample to aggregator with labels
   if (!_aggregator->AddSample(locationIds, sampleValues, timestampNs, labelsetId)) {
@@ -1173,6 +1174,13 @@ bool ProfileExporter::InternSampleLabels(SampleLabels& labels) {
   }
   labels.traceEndpointKeyId = traceEndpointKeyResult.ok;
 
+  auto hangIdKey =
+      ddog_prof_Profile_intern_string(profile, to_CharSlice(LABEL_HANG_ID));
+  if (hangIdKey.tag != DDOG_PROF_STRING_ID_RESULT_OK_GENERATIONAL_ID_STRING_ID) {
+    return fail(hangIdKey.err, "Failed to intern hang id label key");
+  }
+  labels.hangIdKeyId = hangIdKey.ok;
+
   // Intern the "UIHang" key plus its two possible values, then build the two
   // complete labels once so per-sample export only has to pick one of them.
   auto uiHangKeyResult =
@@ -1222,7 +1230,8 @@ ddog_prof_LabelSetId ProfileExporter::CreateLabelSet(
     const SampleLabels& labels,
     std::shared_ptr<ThreadInfo> threadInfo,
     const RumViewContext& rumView,
-    UiHangSampleKind uiHangKind
+    UiHangSampleKind uiHangKind,
+    uint64_t hangId
 ) {
   // Get profile for interning operations
   ddog_prof_Profile* profile = _aggregator->GetProfile();
@@ -1241,6 +1250,18 @@ ddog_prof_LabelSetId ProfileExporter::CreateLabelSet(
     labelIdArray.push_back(labels.uiHangTrueLabelId);
   } else if (uiHangKind == UiHangSampleKind::Recovered) {
     labelIdArray.push_back(labels.uiHangFalseLabelId);
+  }
+
+  if (hangId != 0) {
+    auto label = ddog_prof_Profile_intern_label_num(
+        profile, labels.hangIdKeyId, static_cast<int64_t>(hangId)
+    );
+    if (label.tag == DDOG_PROF_LABEL_ID_RESULT_OK_GENERATIONAL_ID_LABEL_ID) {
+      labelIdArray.push_back(label.ok);
+    } else {
+      ddog_Error_drop(&label.err);
+      LogOnce(Error, "Failed to intern hang id numeric label");
+    }
   }
 
   // Add thread_id label if thread info is available

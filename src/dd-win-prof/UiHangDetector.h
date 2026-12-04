@@ -128,6 +128,7 @@ class UiHangDetector : public IUiHangDetector {
   // held by OnMessage() while it uses _instance, so clearing _instance also waits for a
   // notification being processed
   static std::mutex _instanceMutex;
+  inline static std::atomic<uint64_t> _lastHangId{0};
 
   IUiHangDetectorRuntime& _runtime;
   const uint64_t _sessionId;
