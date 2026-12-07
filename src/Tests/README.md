@@ -42,7 +42,7 @@ build\src\Tests\Debug\Tests.exe
 | `ThreadListTests.cpp` | Thread registration, iteration and session reset, including the atomic current hang ID |
 | `RumContextTests.cpp` | RUM context structs, `Profiler` RUM state management, `Sample` view context, `ProfileExporter` RUM tags/labels |
 | `UiHangDetectorLifetimeTests.cpp` | `UiHangDetector` activation rollback and retry for each stage, active-instance lifetime, teardown order, and hook callback or probe post racing `Stop`/destruction, driven through a fake runtime |
-| `UiHangDetectorSessionTests.cpp` | Stale probes, increasing episode IDs across restarts, stop without recovery, reuse of the start stack and view, and fresh recovery capture after a failed start |
+| `UiHangDetectorSessionTests.cpp` | Stale probes, increasing hang IDs across restarts, stop without recovery, reuse of the start stack and view, and fresh recovery capture after a failed start |
 | `UiHangProfileTests.cpp` | Provider values and phase labels, one hang spanning two or four callback/HTTP exports, and overlapping hangs on two synthetic threads plus an unlabeled control |
 
 ## Integration Tests

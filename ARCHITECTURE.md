@@ -138,7 +138,7 @@ manufacture a recovery event or charge the remaining duration.
   - `_threadInfo` - Associated thread information
   - `_rumViewContext` - RUM view ID and name captured for the sample
   - `_uiHangSampleKind` - `None`, `Detected` or `Recovered`; only endpoints get `UIHang`
-  - `_hangId` - Numeric episode ID at sampling time, or zero to omit the label
+  - `_hangId` - Numeric hang ID at sampling time, or zero to omit the label
 - Configurable values array size (default: 16 slots)
 
 ### Sample Aggregation and Export

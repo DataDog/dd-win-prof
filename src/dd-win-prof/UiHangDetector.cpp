@@ -377,7 +377,7 @@ bool UiHangDetector::CaptureHangContext() {
   bool isTruncated = false;
   uint16_t framesCount = MaxFrameCount;
   if (!_runtime.CaptureThreadStack(
-          _pThreadInfo, _hangFrames.data(), framesCount, isTruncated
+          _pThreadInfo, _hangStartCallstack.data(), framesCount, isTruncated
       ) ||
       framesCount == 0) {
     return false;
@@ -385,7 +385,7 @@ bool UiHangDetector::CaptureHangContext() {
 
   // set a null address for the last frame in case of truncated stack
   if (isTruncated) {
-    _hangFrames[framesCount - 1] = 0;
+    _hangStartCallstack[framesCount - 1] = 0;
   }
 
   _hangFrameCount = framesCount;
@@ -401,12 +401,12 @@ void UiHangDetector::AddHangSample(
     std::chrono::nanoseconds duration
 ) {
   // Normally both endpoints use the start context. If capture failed at detection,
-  // recovery gets one fresh attempt, still using the same episode ID.
+  // recovery gets one fresh attempt, still using the same hang ID.
   if (_hangFrameCount == 0 && !CaptureHangContext()) {
     Log::Debug("UI hang ", startHang ? "start" : "end", " stack capture failed");
     return;
   }
-  Sample sample(timestamp, _pThreadInfo, _hangFrames.data(), _hangFrameCount);
+  Sample sample(timestamp, _pThreadInfo, _hangStartCallstack.data(), _hangFrameCount);
   sample.SetRumViewContext(RumViewContext(_hangView));
   _pHangProvider->Add(std::move(sample), duration, startHang, _currentHangId);
 
