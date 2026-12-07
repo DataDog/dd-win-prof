@@ -20,7 +20,7 @@ typedef struct ProfilingData {
   // Zero on success. Nonzero values are opaque errors with null pprof bytes;
   // pass them to GetProfilingErrorMessage for static descriptive text.
   uint32_t result;
-  // Zstd-compressed pprof (libdatadog v47). Older profiler versions emitted LZ4.
+  // Zstd-compressed pprof. Older profiler versions emitted LZ4.
   // Consumers supporting both versions must detect compression from the frame bytes.
   // Immutable library-owned bytes, valid only during the synchronous callback.
   const uint8_t* pprof_bytes;

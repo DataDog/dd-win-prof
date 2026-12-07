@@ -89,11 +89,11 @@ Assert ($logFiles.Count -gt 0) "Profiler log file exists ($($logFiles.Count) fou
 if ($logFiles.Count -gt 0) {
     $logContent = Get-Content $logFiles[0].FullName -Raw
 
-    $wroteMatch = $logContent | Select-String "Successfully wrote .+ bytes to pprof file"
-    Assert ($null -ne $wroteMatch) "Log contains 'Successfully wrote ... bytes to pprof file'"
+    $wroteMatch = $logContent | Select-String "C profile #[0-9]+.*compressed bytes: [1-9][0-9]*"
+    Assert ($null -ne $wroteMatch) "Log contains a serialized C profile"
 
-    $lastExportMatch = $logContent | Select-String "Export last profile #"
-    Assert ($null -ne $lastExportMatch) "Log contains 'Export last profile #' (final export ran)"
+    $lastExportMatch = $logContent | Select-String "C profile #[0-9]+ final, compressed bytes:"
+    Assert ($null -ne $lastExportMatch) "Log contains the final C profile export"
 
     # Send validation: check that the profile was accepted by the backend (2xx)
     $sendSuccessMatch = $logContent | Select-String "Successfully sent profile, HTTP 2\d{2}"

@@ -75,7 +75,7 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 - Suspends/resumes target threads safely for stack capture
 - Performs Windows-specific stack unwinding using `RtlVirtualUnwind` API
 - Validates stack pointers and handles exceptions
-- Captures up to 512 frames per sample
+- Captures up to 256 frames per sample
 - Uses dedicated Windows APIs (`GetThreadContext`, `RtlLookupFunctionEntry`)
 - avoid memory allocation to limit deadlock (i.e. suspended thread might own the malloc lock)
 
@@ -133,7 +133,7 @@ manufacture a recovery event or charge the remaining duration.
 **`Sample.cpp/.h`** - Individual sample representation
 - Contains:
   - `_timestamp` - High-precision sample timestamp
-  - `_callstack` - Vector of instruction pointer addresses (max 512)
+  - `_callstack` - Vector of instruction pointer addresses (max 256)
   - `_values` - Metrics values (CPU time, sample count, etc.)
   - `_threadInfo` - Associated thread information
   - `_rumViewContext` - RUM view ID and name captured for the sample
@@ -155,16 +155,16 @@ manufacture a recovery event or charge the remaining duration.
 
 **`ProfileExporter.cpp/.h`** - Profile export manager
 - Receives samples from `SamplesCollector`
-- Manages libdatadog profile creation with labels/values and export
-- Re-interns sample label keys after each export: `process_id`, `thread id`, `thread_name`, `rum.view_id`, `trace endpoint`, `UIHang` and `hang id`.
+- Adapts Windows metadata/labels to the pure C aggregation package; delivers owned Zstd bytes
+- Refreshes sample label keys after each export: `process_id`, `thread id`, `thread_name`, `rum.view_id`, `trace endpoint`, `UIHang` and `hang id`.
 - Generates unique runtime IDs for profile identification
 
-**`PprofAggregator.cpp/.h`** - libdatadog integration
-- C++ wrapper around libdatadog profiling APIs
+**`PprofAggregator.cpp/.h`** - pure C aggregation adapter
+- C++ wrapper around `packages/profile-aggregation`
 - Handles profile initialization with sample types
 - Supports multiple sample types: CPU_SAMPLES, CPU_TIME_NS, WALL_TIME_NS, etc.
 - Provides profile serialization to pprof format
-- Manages libdatadog resource lifecycle
+- Manages C profile ownership and reset generations
 
 ### Utility and Platform Components
 
@@ -194,9 +194,9 @@ manufacture a recovery event or charge the remaining duration.
 4. **Stack Capture**: `StackFrameCollector` captures call stacks from these threads
 5. **Sample Storage**: `CpuTimeProvider` stores samples via `CollectorBase`
 6. **Collection**: `SamplesCollector` worker thread collects samples every 60ms
-7. **Aggregation**: `PprofAggregator` aggregate samples into a lobdatadog profile
+7. **Aggregation**: `PprofAggregator` aggregates samples through `libdd-c` (`ddc::profiling`)
 8. **Export**: `SamplesCollector` exporter thread triggers profile export every 60s
-9. **Upload**: `ProfileExporter` serialize profile into pprof format and upload it to Datadog via libdatadog
+9. **Delivery**: `ProfileExporter` streams Zstd pprof through `libdd-c` and delivers SDK callback bytes or local debug files. Optional standalone HTTP (`DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=ON`) passes the compressed bytes directly to `libdatadog`'s `ddog_prof_EncodedProfile_from_bytes` + `ddog_prof_Exporter_send_blocking` behind a private export-only boundary. SDK builds set `DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER=OFF` and exclude `libdatadog` completely.
 
 ### Threading Model
 
@@ -232,7 +232,7 @@ Function names are not symbolized by default. To enable symbolization, set `Prof
 
 **Hardcoded settings**:
 - Collection period: 60ms  
-- Max stack frames: 512
+- Max stack frames: 256
 
 ## Next steps 
 - lock provider: detect wait pauses (use Wait Chain Transversal Windows API)

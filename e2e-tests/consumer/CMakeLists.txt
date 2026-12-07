@@ -19,6 +19,8 @@ endif()
 file(TO_CMAKE_PATH "${DD_WIN_PROF_SOURCE_DIR}" DD_WIN_PROF_SOURCE_DIR)
 
 include(FetchContent)
+# Leave DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER unset so this test verifies the
+# embedded default (OFF) rather than masking regressions with an explicit override.
 FetchContent_Declare(dd-win-prof SOURCE_DIR "${DD_WIN_PROF_SOURCE_DIR}")
 FetchContent_MakeAvailable(dd-win-prof)
 

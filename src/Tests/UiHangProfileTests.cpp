@@ -253,11 +253,17 @@ TEST_F(UiHangProfileTest, CallbackKeepsWaitAndHangCustomSlotsAcrossTwoFlushes) {
 }
 
 TEST_F(UiHangProfileTest, PartialEndpointsAcrossFlushesDoNotInventDurations) {
-  for (bool http : {false, true}) ExportSpanningHang(2, http);
+  ExportSpanningHang(2, false);
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+  ExportSpanningHang(2, true);
+#endif
 }
 
 TEST_F(UiHangProfileTest, FourFlushesHaveOnlyOrdinarySamplesInTheMiddle) {
-  for (bool http : {false, true}) ExportSpanningHang(4, http);
+  ExportSpanningHang(4, false);
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
+  ExportSpanningHang(4, true);
+#endif
 }
 
 TEST_F(UiHangProfileTest, OverlappingThreadsKeepIndependentLabels) {
@@ -294,6 +300,7 @@ TEST_F(UiHangProfileTest, OverlappingThreadsKeepIndependentLabels) {
   WriteTestProfile("overlap.pprof", profiles[0].pprof);
 }
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 TEST_F(UiHangProfileTest, HttpKeepsWaitAndHangCustomSlotsAcrossTwoFlushes) {
   LocalHttpServer server;
   ScopedEnvironment agent("DD_TRACE_AGENT_URL", server.Url());
@@ -327,4 +334,5 @@ TEST_F(UiHangProfileTest, HttpKeepsWaitAndHangCustomSlotsAcrossTwoFlushes) {
     WriteHttpTestProfile("http-" + std::to_string(i + 1) + ".pprof", requests[i].body);
   }
 }
+#endif  // DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 }  // namespace
