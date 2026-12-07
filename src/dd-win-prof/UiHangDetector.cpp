@@ -514,7 +514,7 @@ void UiHangDetector::WatchdogLoop() {
             // Never post a message or suspend the UI thread while holding this lock.
             std::lock_guard<std::mutex> lock(_instanceMutex);
             if (_isProcessed.load()) {
-              continue;  // already responsive: no episode, post again next tick
+              continue;  // already responsive: no hang, post again next tick
             }
             now = (std::max)(now, _runtime.GetHighPrecisionTimestamp());
             _state = WatchdogState::Hang;

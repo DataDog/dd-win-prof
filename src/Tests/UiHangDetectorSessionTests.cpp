@@ -391,7 +391,7 @@ TEST_F(UiHangDetectorSessionTests, ProbeCarriesSessionId) {
   detector->Stop();
 }
 
-TEST_F(UiHangDetectorSessionTests, AcknowledgementBeforePublicationSkipsEpisode) {
+TEST_F(UiHangDetectorSessionTests, AcknowledgementBeforePublicationSkipsHang) {
   SessionProviders providers;
   auto detector = StartDetector(41, providers, 0ms);
   _pThread->SetLastWaitSampleTimestamp(50ms);
@@ -584,7 +584,7 @@ TEST_F(UiHangDetectorSessionTests, FailedSecondStartUsesFreshRecoveryContext) {
   _runtime.RunTick();
   ASSERT_EQ(providers.Drain().size(), 2u);
 
-  // An unsafe unwind at detection must not resurrect the first episode's context.
+  // An unsafe unwind at detection must not resurrect the hang start's context.
   auto saved = StackFrameCollector::GetLoaderFlagsState();
   StackFrameCollector::SetLoaderFlagsState(
       StackFrameCollector::LoaderFlagsState::Mismatch

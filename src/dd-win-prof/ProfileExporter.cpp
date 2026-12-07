@@ -1326,7 +1326,7 @@ std::optional<ddog_prof_LabelSetId> ProfileExporter::CreateLabelSet(
           ")"
       );
       ddog_Error_drop(&threadIdLabelResult.err);
-      // An episode cannot be paired without both thread id and hang id.
+      // A hang cannot be paired without both thread id and hang id.
       if (hangId != 0) return std::nullopt;
     }
 
