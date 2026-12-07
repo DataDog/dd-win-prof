@@ -183,11 +183,9 @@ class StackSamplerLoopTests : public ::testing::Test {
     return true;
   }
 
-  // With a never elapsing period, the only object wait of the loop thread is the
-  // one for its next iteration.
-  static bool WaitForLoopToWait(HANDLE hLoopThread) {
-    return WaitUntil([hLoopThread] {
-      auto [isWaiting, waitReason, failure] = OsSpecificApi::IsWaiting(hLoopThread);
+  static bool WaitForThreadToBlockOnObject(HANDLE hThread) {
+    return WaitUntil([hThread] {
+      auto [isWaiting, waitReason, failure] = OsSpecificApi::IsWaiting(hThread);
       return !failure && isWaiting && (waitReason == kUserRequestWaitReason);
     });
   }
@@ -253,6 +251,10 @@ TEST_F(
       &_configuration, &_threadList, nullptr, &_wallTimeProvider, &view, &view
   );
   auto thread = _threadList.GetThread(_sampledThreadId);
+  ASSERT_NE(thread, nullptr);
+  // Avoid capturing the worker's Windows startup stack before it reaches its wait.
+  ASSERT_TRUE(WaitForThreadToBlockOnObject(thread->GetOsThreadHandle()))
+      << "sampled worker never reached its wait";
   thread->SetCurrentHangId(7);
   thread->SetLastWaitSampleTimestamp(10ns);
   const auto cpuBaseline = thread->GetLastWaitSampleTimestamp();
@@ -296,7 +298,7 @@ TEST_F(StackSamplerLoopTests, StopWakesLoopWaitingForNextIteration) {
   loop->Start();
   ScopedHandle hLoopThread = DuplicateLoopThreadHandle(*loop);
   ASSERT_TRUE(hLoopThread.IsValid());
-  EXPECT_TRUE(WaitForLoopToWait(hLoopThread));
+  EXPECT_TRUE(WaitForThreadToBlockOnObject(hLoopThread));
 
   loop->Stop();
   EXPECT_EQ(::WaitForSingleObject(hLoopThread, 0), WAIT_OBJECT_0);
@@ -340,7 +342,7 @@ TEST_F(StackSamplerLoopTests, DestructionStopsWaitingLoop) {
   loop->Start();
   ScopedHandle hLoopThread = DuplicateLoopThreadHandle(*loop);
   ASSERT_TRUE(hLoopThread.IsValid());
-  EXPECT_TRUE(WaitForLoopToWait(hLoopThread));
+  EXPECT_TRUE(WaitForThreadToBlockOnObject(hLoopThread));
 
   loop.reset();
 
