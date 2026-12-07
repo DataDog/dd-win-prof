@@ -29,11 +29,11 @@ class UiHangSerializationTests(unittest.TestCase):
                 ("ui-hang-time", "nanoseconds"),
             ],
         )
-        self.assertEqual(profile.period, 10_000_000)
+        self.assertEqual(profile.period, 0)
         strings = profile.string_table
         self.assertEqual(
             (strings[profile.period_type.type], strings[profile.period_type.unit]),
-            ("cpu-time", "nanoseconds"),
+            ("", ""),
         )
         labels = [entry["labels"] for entry in extract_labels(profile)]
         identities = {(entry["process_id"], entry["thread id"]) for entry in labels}

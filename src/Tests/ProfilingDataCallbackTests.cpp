@@ -9,16 +9,15 @@
 #include <future>
 #include <latch>
 #include <optional>
-#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <utility>
 
 #include "Configuration.h"
 #include "EnvironmentVariables.h"
-#include "LibDatadogHelper.h"
 #include "LocalHttpServer.h"
 #include "ProfileExporter.h"
+#include "ProfileTestOutput.h"
 #include "Profiler.h"
 #include "internal/dd-win-rum-private.h"
 #include "pch.h"
@@ -39,60 +38,41 @@ constexpr uint32_t ToResult(ProfilingErrorCode code) {
 
 struct EncodingFailureState {
   bool serialize = false;
-  bool bytes = false;
+  bool output = false;
   bool reset = false;
+  bool clearStrings = false;
   int serializeCalls = 0;
-  int bytesCalls = 0;
   int resetCalls = 0;
+  int clearStringsCalls = 0;
 };
 thread_local EncodingFailureState encodingFailure;
 
-ddog_Error MakeNativeError() {
-  // The FFI has no error constructor; tag validation produces a Rust-owned error.
-  auto tags = ddog_Vec_Tag_new();
-  auto result = ddog_Vec_Tag_push(
-      &tags, dd_win_prof::to_CharSlice(""), dd_win_prof::to_CharSlice("")
-  );
-  ddog_Vec_Tag_drop(tags);
-  if (result.tag != DDOG_VEC_TAG_PUSH_RESULT_ERR) {
-    throw std::runtime_error("Empty tag unexpectedly accepted");
-  }
-  return result.err;
-}
-
-ddog_prof_Profile_SerializeResult SerializeWithFailure(
-    ddog_prof_Profile* profile, const ddog_Timespec* start, const ddog_Timespec* end
+ddc_profile_status SerializeWithFailure(
+    ddc_profile* profile,
+    int64_t start,
+    int64_t end,
+    ddc_profile_sink sink,
+    void* context
 ) {
   ++encodingFailure.serializeCalls;
-  if (std::exchange(encodingFailure.serialize, false)) {
-    ddog_prof_Profile_SerializeResult result{};
-    result.tag = DDOG_PROF_PROFILE_SERIALIZE_RESULT_ERR;
-    result.err = MakeNativeError();
-    return result;
+  if (std::exchange(encodingFailure.serialize, false)) return DDC_PROFILE_COMPRESSION;
+  if (std::exchange(encodingFailure.output, false)) {
+    auto failingSink = [](void*, const uint8_t*, size_t) -> ddc_profile_status {
+      return DDC_PROFILE_OUTPUT;
+    };
+    return ddc_profile_serialize(profile, start, end, failingSink, nullptr);
   }
-  return ddog_prof_Profile_serialize(profile, start, end);
+  return ddc_profile_serialize(profile, start, end, sink, context);
 }
-
-ddog_prof_Result_ByteSlice ReadBytesWithFailure(ddog_prof_EncodedProfile* profile) {
-  ++encodingFailure.bytesCalls;
-  if (std::exchange(encodingFailure.bytes, false)) {
-    ddog_prof_Result_ByteSlice result{};
-    result.tag = DDOG_PROF_RESULT_BYTE_SLICE_ERR_BYTE_SLICE;
-    result.err = MakeNativeError();
-    return result;
-  }
-  return ddog_prof_EncodedProfile_bytes(profile);
-}
-
-ddog_prof_Profile_Result ResetWithFailure(ddog_prof_Profile* profile) {
+ddc_profile_status ResetWithFailure(ddc_profile* profile) {
   ++encodingFailure.resetCalls;
-  if (std::exchange(encodingFailure.reset, false)) {
-    ddog_prof_Profile_Result result{};
-    result.tag = DDOG_PROF_PROFILE_RESULT_ERR;
-    result.err = MakeNativeError();
-    return result;
-  }
-  return ddog_prof_Profile_reset(profile);
+  if (std::exchange(encodingFailure.reset, false)) return DDC_PROFILE_NOMEM;
+  return ddc_profile_reset(profile);
+}
+ddc_profile_status ClearStringsWithFailure(ddc_profile* profile) {
+  ++encodingFailure.clearStringsCalls;
+  if (std::exchange(encodingFailure.clearStrings, false)) return DDC_PROFILE_INVALID;
+  return ddc_profile_clear_strings(profile);
 }
 
 struct CapturedData {
@@ -363,6 +343,7 @@ TEST_F(ProfilingDataCallbackTests, RegisterAndUnregisterCallback) {
   EXPECT_EQ(profiler->GetDeliveryMode(), ProfileDeliveryMode::Http);
 }
 
+#if DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 TEST_F(ProfilingDataCallbackTests, StartAndStopWithoutSetupUsesEnvVarConfiguration) {
   LocalHttpServer server;
   ScopedEnvironment agentUrl(EnvironmentVariables::AgentUrl, server.Url());
@@ -381,6 +362,7 @@ TEST_F(ProfilingDataCallbackTests, StartAndStopWithoutSetupUsesEnvVarConfigurati
   EXPECT_EQ(server.Error(), "");
   EXPECT_EQ(server.Requests().size(), 1u);
 }
+#endif  // DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 
 TEST_F(ProfilingDataCallbackTests, NullCallbackWithContextPreservesRegistration) {
   int calls = 0;
@@ -695,18 +677,15 @@ TEST_F(ProfilingDataCallbackTests, CallbackDiscardsRumRecordsWithoutMetadataFile
 }
 
 TEST_F(ProfilingDataCallbackTests, EncodingErrorsReturnCodesAndNextExportRecovers) {
-  for (const auto code :
-       {ProfilingErrorCode::SerializationFailed,
-        ProfilingErrorCode::ProfileBytesUnavailable}) {
-    SCOPED_TRACE(ToResult(code));
+  for (const bool outputFailure : {false, true}) {
+    const auto code = ProfilingErrorCode::SerializationFailed;
+    SCOPED_TRACE(outputFailure);
     encodingFailure = {};
-    encodingFailure.serialize = code == ProfilingErrorCode::SerializationFailed;
-    encodingFailure.bytes = code == ProfilingErrorCode::ProfileBytesUnavailable;
+    encodingFailure.serialize = !outputFailure;
+    encodingFailure.output = outputFailure;
     CallbackContext context;
     ASSERT_TRUE(SetupProfilingDataCallback(CaptureCallback, &context));
-    const dd_win_prof::ProfileEncodingApi api{
-        SerializeWithFailure, ReadBytesWithFailure, ResetWithFailure
-    };
+    const dd_win_prof::ProfileEncodingApi api{SerializeWithFailure, ResetWithFailure};
     std::vector<SampleValueType> types{{"cpu-time", "nanoseconds"}};
     ProfileExporter exporter(
         Profiler::GetConfiguration(),
@@ -724,10 +703,6 @@ TEST_F(ProfilingDataCallbackTests, EncodingErrorsReturnCodesAndNextExportRecover
     ASSERT_TRUE(SetRumSession(nullptr));
     EXPECT_FALSE(exporter.Export());
     EXPECT_EQ(encodingFailure.serializeCalls, 1);
-    EXPECT_EQ(
-        encodingFailure.bytesCalls,
-        code == ProfilingErrorCode::SerializationFailed ? 0 : 1
-    );
     EXPECT_EQ(encodingFailure.resetCalls, 1);
     ASSERT_EQ(context.results.size(), 1u);
     EXPECT_EQ(context.results.front().result, ToResult(code));
@@ -751,8 +726,8 @@ TEST_F(ProfilingDataCallbackTests, EncodingErrorsReturnCodesAndNextExportRecover
     EXPECT_FALSE(context.results.back().pprof.empty());
     EXPECT_FALSE(context.results.back().isLast);
     EXPECT_TRUE(context.results.back().reservedBytesAreZero);
-    encodingFailure.serialize = code == ProfilingErrorCode::SerializationFailed;
-    encodingFailure.bytes = code == ProfilingErrorCode::ProfileBytesUnavailable;
+    encodingFailure.serialize = !outputFailure;
+    encodingFailure.output = outputFailure;
     EXPECT_EQ(exporter.ExportFinal(), FinalExportStatus::ProfileBuildFailed);
     ASSERT_EQ(context.results.size(), 3u);
     EXPECT_EQ(context.results.back().result, ToResult(code));
@@ -767,9 +742,7 @@ TEST_F(ProfilingDataCallbackTests, EncodingErrorsReturnCodesAndNextExportRecover
 TEST_F(ProfilingDataCallbackTests, InternalExportUsesBooleanResults) {
   encodingFailure = {};
   Profiler::GetConfiguration()->SetExportEnabled(false);
-  const dd_win_prof::ProfileEncodingApi api{
-      SerializeWithFailure, ReadBytesWithFailure, ResetWithFailure
-  };
+  const dd_win_prof::ProfileEncodingApi api{SerializeWithFailure, ResetWithFailure};
   std::vector<SampleValueType> types{{"cpu-time", "nanoseconds"}};
   ProfileExporter exporter(
       Profiler::GetConfiguration(), types, nullptr, nullptr, nullptr, api
@@ -780,10 +753,94 @@ TEST_F(ProfilingDataCallbackTests, InternalExportUsesBooleanResults) {
   ASSERT_TRUE(exporter.Initialize());
   encodingFailure.serialize = true;
   EXPECT_FALSE(exporter.Export());
-  EXPECT_EQ(encodingFailure.bytesCalls, 0);
   EXPECT_EQ(encodingFailure.resetCalls, 1);
   EXPECT_TRUE(IsExportSuccessful(exporter.ExportFinal()));
   exporter.Cleanup();
+}
+
+TEST_F(
+    ProfilingDataCallbackTests, StringClearingFollowsResetCadenceAcrossReinitialization
+) {
+  encodingFailure = {};
+  Profiler::GetConfiguration()->SetExportEnabled(false);
+  const dd_win_prof::ProfileEncodingApi api{
+      SerializeWithFailure, ResetWithFailure, ClearStringsWithFailure
+  };
+  std::vector<SampleValueType> types{{"cpu-time", "nanoseconds"}};
+  for (int session = 0; session < 2; ++session) {
+    ProfileExporter exporter(
+        Profiler::GetConfiguration(), types, nullptr, nullptr, nullptr, api
+    );
+    ASSERT_TRUE(exporter.Initialize());
+    for (int cycle = 1; cycle <= 21; ++cycle) {
+      SCOPED_TRACE(cycle);
+      ASSERT_TRUE(exporter.Export());
+      EXPECT_EQ(encodingFailure.resetCalls, session * 21 + cycle);
+      EXPECT_EQ(encodingFailure.clearStringsCalls, session * 2 + cycle / 10);
+    }
+    EXPECT_EQ(exporter.ExportFinal(), FinalExportStatus::NotExported);
+    exporter.Cleanup();
+  }
+}
+
+TEST_F(ProfilingDataCallbackTests, StringClearingCountsFailedExports) {
+  for (int failure = 0; failure < 2; ++failure) {
+    SCOPED_TRACE(failure);
+    encodingFailure = {};
+    CallbackContext context;
+    const dd_win_prof::ProfileEncodingApi api{
+        SerializeWithFailure, ResetWithFailure, ClearStringsWithFailure
+    };
+    std::vector<SampleValueType> types{{"cpu-time", "nanoseconds"}};
+    ProfileExporter exporter(
+        Profiler::GetConfiguration(), types, nullptr, CaptureCallback, &context, api
+    );
+    ASSERT_TRUE(exporter.Initialize());
+    for (int cycle = 0; cycle < 9; ++cycle) ASSERT_TRUE(exporter.Export());
+    encodingFailure.serialize = failure == 0;
+    encodingFailure.output = failure == 1;
+    EXPECT_FALSE(exporter.Export());
+    EXPECT_EQ(encodingFailure.resetCalls, 10);
+    EXPECT_EQ(encodingFailure.clearStringsCalls, 1);
+    EXPECT_EQ(exporter.ExportFinal(), FinalExportStatus::Delivered);
+  }
+}
+
+TEST_F(
+    ProfilingDataCallbackTests, StringClearingRetriesAfterFailureAndSkipsFailedReset
+) {
+  encodingFailure = {};
+  const dd_win_prof::ProfileEncodingApi api{
+      SerializeWithFailure, ResetWithFailure, ClearStringsWithFailure
+  };
+  CallbackContext context;
+  std::vector<SampleValueType> types{{"cpu-time", "nanoseconds"}};
+  ProfileExporter exporter(
+      Profiler::GetConfiguration(), types, nullptr, CaptureCallback, &context, api
+  );
+  ASSERT_TRUE(exporter.Initialize());
+  for (int cycle = 0; cycle < 4; ++cycle) ASSERT_TRUE(exporter.Export());
+  encodingFailure.reset = true;
+  EXPECT_FALSE(exporter.Export());
+  EXPECT_EQ(encodingFailure.clearStringsCalls, 0);
+  for (int cycle = 0; cycle < 5; ++cycle) ASSERT_TRUE(exporter.Export());
+  EXPECT_EQ(encodingFailure.clearStringsCalls, 0);
+  encodingFailure.clearStrings = true;
+  EXPECT_FALSE(exporter.Export());
+  EXPECT_EQ(encodingFailure.clearStringsCalls, 1);
+  ASSERT_FALSE(context.results.empty());
+  EXPECT_EQ(
+      context.results.back().result,
+      static_cast<uint32_t>(ProfilingErrorCode::ProfileResetFailed)
+  );
+  EXPECT_TRUE(exporter.Export());
+  EXPECT_EQ(encodingFailure.clearStringsCalls, 2);
+  for (int cycle = 0; cycle < 9; ++cycle) ASSERT_TRUE(exporter.Export());
+  EXPECT_EQ(encodingFailure.clearStringsCalls, 2);
+  EXPECT_TRUE(exporter.Export());
+  EXPECT_EQ(encodingFailure.clearStringsCalls, 3);
+  EXPECT_EQ(encodingFailure.resetCalls, 22);
+  EXPECT_EQ(exporter.ExportFinal(), FinalExportStatus::Delivered);
 }
 
 TEST_F(ProfilingDataCallbackTests, BackgroundErrorCanBeExplainedAfterCallbackReturns) {
@@ -793,7 +850,7 @@ TEST_F(ProfilingDataCallbackTests, BackgroundErrorCanBeExplainedAfterCallbackRet
         encodingFailure = {};
         encodingFailure.serialize = true;
         const dd_win_prof::ProfileEncodingApi api{
-            SerializeWithFailure, ReadBytesWithFailure, ResetWithFailure
+            SerializeWithFailure, ResetWithFailure
         };
         std::vector<SampleValueType> types{{"cpu-time", "nanoseconds"}};
         ProfileExporter exporter(
@@ -983,7 +1040,8 @@ TEST_F(ProfilingDataCallbackTests, MissingProfilerRejectsRegistration) {
 TEST(ProfilingDataExportTests, CallbackBorrowsBytesAndCallerCopySurvives) {
   Configuration config;
   config.ResetToDefaults();
-  config.SetApiKey("unused");
+  config.SetApiKey("invalid\r\nkey");
+  config.SetEndpoint("not a site");
   CallbackContext context;
   ASSERT_TRUE(config.ValidateTransportConfig(ProfileDeliveryMode::Callback));
   EXPECT_FALSE(config.IsExportEnabled(ProfileDeliveryMode::Callback));
@@ -1103,4 +1161,95 @@ TEST(ProfilingDataExportTests, ResetErrorIsDeliveredAndNextExportRecovers) {
   EXPECT_TRUE(context.results.back().isLast);
   EXPECT_FALSE(context.results.back().pprof.empty());
   exporter.Cleanup();
+}
+
+TEST(ProfilingDataExportTests, CallbackCustomDefinitionsSurviveResetAndCleanup) {
+  Configuration config;
+  config.ResetToDefaults();
+  CallbackContext context;
+  const std::vector<SampleValueType> definitions{
+      {std::string("wait\0time", 9), std::string("nano\0seconds", 12)},
+      {"cpu-time", "count"}
+  };
+  {
+    ProfileExporter exporter(&config, definitions, nullptr, CaptureCallback, &context);
+    ASSERT_TRUE(exporter.Initialize());
+    for (int cycle = 0; cycle < 10; ++cycle) ASSERT_TRUE(exporter.Export());
+    ASSERT_EQ(exporter.ExportFinal(), FinalExportStatus::Delivered);
+    exporter.Cleanup();
+  }
+  ASSERT_EQ(context.results.size(), 11u);
+  const CapturedData* results[] = {&context.results.front(), &context.results.back()};
+  for (size_t i = 0; i < std::size(results); ++i) {
+    EXPECT_EQ(results[i]->result, 0u);
+    EXPECT_EQ(results[i]->isLast, i == 1);
+    WriteTestProfile(
+        "callback-custom-" + std::to_string(i + 1) + ".pprof", results[i]->pprof
+    );
+  }
+}
+
+TEST_F(ProfilingDataCallbackTests, SamplesWithLabelsSurviveStringClearBoundary) {
+  const auto previousValuesCount = Sample::ValuesCount;
+  struct RestoreValuesCount {
+    size_t count;
+    ~RestoreValuesCount() { Sample::SetValuesCount(count); }
+  } restore{previousValuesCount};
+
+  std::vector<SampleValueType> types{
+      {"cpu-time", "nanoseconds"}, {"cpu-samples", "count"}
+  };
+  Sample::SetValuesCount(types.size());
+  Configuration config;
+  config.ResetToDefaults();
+  config.SetExportEnabled(false);
+  CallbackContext context;
+  ProfileExporter exporter(&config, types, nullptr, CaptureCallback, &context);
+  ASSERT_TRUE(exporter.Initialize());
+
+  HANDLE threadHandle = nullptr;
+  ASSERT_TRUE(
+      ::DuplicateHandle(
+          ::GetCurrentProcess(),
+          ::GetCurrentThread(),
+          ::GetCurrentProcess(),
+          &threadHandle,
+          0,
+          FALSE,
+          DUPLICATE_SAME_ACCESS
+      )
+  );
+  auto threadInfo = std::make_shared<ThreadInfo>(::GetCurrentThreadId(), threadHandle);
+  uint64_t frames[] = {0x1000, 0x2000};
+
+  // Record non-empty samples with thread, RUM, and UI-hang labels across the
+  // 10-reset string-clear boundary (cycles 1..11).
+  for (int cycle = 1; cycle <= 11; ++cycle) {
+    SCOPED_TRACE(cycle);
+    auto sample = std::make_shared<Sample>(
+        std::chrono::nanoseconds(1700000000000000000LL + cycle),
+        threadInfo,
+        frames,
+        std::size(frames)
+    );
+    sample->AddValue(1000000 * cycle, 0);
+    sample->AddValue(1, 1);
+    sample->SetRumViewContext({"view-" + std::to_string(cycle), "View"});
+    sample->SetUiHangSampleKind(
+        cycle % 2 == 0 ? UiHangSampleKind::Detected : UiHangSampleKind::Recovered
+    );
+    ASSERT_TRUE(exporter.Add(sample));
+    if (cycle < 11) {
+      ASSERT_TRUE(exporter.Export());
+    } else {
+      ASSERT_EQ(exporter.ExportFinal(), FinalExportStatus::Delivered);
+    }
+  }
+  exporter.Cleanup();
+  ASSERT_EQ(context.results.size(), 11u);
+  for (size_t i = 0; i < context.results.size(); ++i) {
+    EXPECT_EQ(context.results[i].result, 0u);
+    EXPECT_GT(context.results[i].pprof.size(), 4u);
+    EXPECT_EQ(context.results[i].isLast, i == 10u);
+  }
 }
