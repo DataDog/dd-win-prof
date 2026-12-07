@@ -4,6 +4,8 @@
 
 #include "UiHangDetector.h"
 
+#include <algorithm>
+
 #include "Log.h"
 #include "OpSysTools.h"
 #include "ProfilingConstants.h"
@@ -514,6 +516,7 @@ void UiHangDetector::WatchdogLoop() {
             if (_isProcessed.load()) {
               continue;  // already responsive: no episode, post again next tick
             }
+            now = (std::max)(now, _runtime.GetHighPrecisionTimestamp());
             _state = WatchdogState::Hang;
             _hangDetectionTimestamp = now;
             _currentHangId = ++_lastHangId;
@@ -535,12 +538,12 @@ void UiHangDetector::WatchdogLoop() {
       if (isProcessed) {
         // so, emit a sample for its ending
         std::chrono::nanoseconds timestamp = _processedProbeTimestamp.load();
-        std::chrono::nanoseconds hangDuration = timestamp - _hangDetectionTimestamp;
-        if (hangDuration < 0ns) {
-          // handle race condition where the probe message was processed JUST before the
-          // hang detection timestamp was set
-          hangDuration = 1ms;
+        if (timestamp <= _hangDetectionTimestamp) {
+          // system_clock has 100 ns resolution and is not monotonic: keep the
+          // recovery endpoint strictly after detection with a positive duration.
+          timestamp = _hangDetectionTimestamp + 1ns;
         }
+        std::chrono::nanoseconds hangDuration = timestamp - _hangDetectionTimestamp;
         AddHangSample(false, timestamp, hangDuration);
 
         // The hook already cleared the sampled marker at timestamp. Retire the

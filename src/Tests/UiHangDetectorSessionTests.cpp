@@ -409,6 +409,69 @@ TEST_F(UiHangDetectorSessionTests, AcknowledgementBeforePublicationSkipsEpisode)
   EXPECT_EQ(providers.Drain().size(), 1u);
 }
 
+TEST_F(UiHangDetectorSessionTests, DelayedPublicationAdvancesDetectionTimestamp) {
+  SessionProviders providers;
+  auto detector = StartDetector(41, providers, 0ms);
+  _runtime.SetTime(200ms);
+  // Simulate watchdog preemption between threshold check and publication under lock.
+  _runtime.onTimestamp = [&] {
+    EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);
+    _runtime.SetTime(225ms);
+  };
+  _runtime.RunTick();
+  ASSERT_TRUE(_pThread->IsHangDetected());
+
+  _runtime.SetTime(300ms);
+  _runtime.Deliver(Probe(41));
+  _runtime.RunTick();
+
+  auto samples = providers.Drain();
+  ASSERT_EQ(samples.size(), 2u);
+  ExpectSample(samples[0], UiHangSampleKind::Detected, 225ms, 225ms);
+  ExpectSample(samples[1], UiHangSampleKind::Recovered, 300ms, 75ms);
+
+  // A backward wall-clock step before publication must not shrink initial duration.
+  _runtime.SetTime(500ms);
+  _runtime.onTimestamp = [&] { _runtime.SetTime(450ms); };
+  _runtime.RunTick();
+  samples = providers.Drain();
+  ASSERT_EQ(samples.size(), 1u);
+  ExpectSample(samples[0], UiHangSampleKind::Detected, 500ms, 200ms);
+  detector->Stop();
+}
+
+TEST_F(
+    UiHangDetectorSessionTests, NonAdvancingRecoveryClockKeepsOrderedPositiveEndpoint
+) {
+  SessionProviders providers;
+  auto detector = StartDetector(41, providers, 0ms);
+
+  // Same system_clock tick as detection (timestamp == _hangDetectionTimestamp).
+  DetectHang(0ms);
+  _runtime.Deliver(Probe(41));
+  _runtime.RunTick();
+  auto samples = providers.Drain();
+  ASSERT_EQ(samples.size(), 2u);
+  ExpectSample(samples[0], UiHangSampleKind::Detected, 200ms, 200ms);
+  EXPECT_EQ(samples[1].GetUiHangSampleKind(), UiHangSampleKind::Recovered);
+  EXPECT_EQ(samples[1].GetTimestamp(), 200ms + 1ns);
+  EXPECT_EQ(samples[1].GetValues()[0], 1);
+
+  // Backward wall-clock jump at recovery (timestamp < _hangDetectionTimestamp).
+  DetectHang(200ms);
+  _runtime.SetTime(350ms);
+  _runtime.Deliver(Probe(41));
+  EXPECT_EQ(_pThread->SetLastWaitSampleTimestamp(0ns), 350ms);
+  _runtime.RunTick();
+  samples = providers.Drain();
+  ASSERT_EQ(samples.size(), 2u);
+  ExpectSample(samples[0], UiHangSampleKind::Detected, 400ms, 200ms);
+  EXPECT_EQ(samples[1].GetUiHangSampleKind(), UiHangSampleKind::Recovered);
+  EXPECT_EQ(samples[1].GetTimestamp(), 400ms + 1ns);
+  EXPECT_EQ(samples[1].GetValues()[0], 1);
+  detector->Stop();
+}
+
 TEST_F(
     UiHangDetectorSessionTests, RecoveredStackKeepsOrderedStartFramesAndTruncationMarker
 ) {
