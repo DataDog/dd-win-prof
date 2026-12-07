@@ -30,6 +30,27 @@ int64_t ToUnixTimeMs(std::chrono::system_clock::time_point time) {
       .count();
 }
 
+ScopedHandle CreateNewDebugFile(const std::string& path) {
+  return ScopedHandle(
+      ::CreateFileA(
+          path.c_str(),
+          GENERIC_WRITE,
+          FILE_SHARE_READ,
+          nullptr,
+          CREATE_NEW,
+          FILE_ATTRIBUTE_NORMAL,
+          nullptr
+      )
+  );
+}
+
+bool WriteAllBytes(HANDLE file, const void* data, size_t size) {
+  DWORD written = 0;
+  return size <= MAXDWORD &&
+         ::WriteFile(file, data, static_cast<DWORD>(size), &written, nullptr) &&
+         written == size;
+}
+
 // Called from a catch block; logging must not throw out of ExportFinal.
 void LogFinalExportException() noexcept {
   try {
@@ -569,53 +590,34 @@ bool ProfileExporter::WriteDebugFiles(
     Log::Error("Invalid timestamp for debug profile");
     return false;
   }
-  const auto prefix =
+  const auto timestampPrefix =
       std::format("{}{}_{:03}", _debugPprofPrefix, stamp, endUnixTimeMs % 1000);
   for (uint32_t collision = 0;; ++collision) {
-    const auto stem = std::format("{}_{:010}", prefix, collision);
+    const auto exportPathPrefix = std::format("{}_{:010}", timestampPrefix, collision);
     // A user may have moved just the pprof and left its companion behind.
-    const auto rumPath = stem + ".rum-views.json";
+    const auto rumPath = exportPathPrefix + ".rum-views.json";
     if (::GetFileAttributesA(rumPath.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
-    auto create = [](const std::string& path) {
-      return ScopedHandle(
-          ::CreateFileA(
-              path.c_str(),
-              GENERIC_WRITE,
-              FILE_SHARE_READ,
-              nullptr,
-              CREATE_NEW,
-              FILE_ATTRIBUTE_NORMAL,
-              nullptr
-          )
-      );
-    };
-    // Reserve the shared stem, across all processes and sessions writing here.
+
+    // Reserve the shared prefix across all processes and sessions writing here.
     // Existing second-resolution files have different names and remain readable.
-    const auto profilePath = stem + ".zstd.pprof";
-    ScopedHandle profile = create(profilePath);
+    const auto profilePath = exportPathPrefix + ".zstd.pprof";
+    auto profile = CreateNewDebugFile(profilePath);
     if (!profile.IsValid()) {
       auto error = ::GetLastError();
       if (error == ERROR_FILE_EXISTS) continue;
-      Log::Error("Cannot create debug pprof file ", stem, ": ", error);
+      Log::Error("Cannot create debug pprof file ", exportPathPrefix, ": ", error);
       return false;
     }
-    auto write = [](HANDLE file, const void* data, size_t size) {
-      DWORD written = 0;
-      return size <= MAXDWORD &&
-             ::WriteFile(file, data, static_cast<DWORD>(size), &written, nullptr) &&
-             written == size;
-    };
-    if (!write(profile, bytes.ptr, bytes.len)) {
-      Log::Error("Failed to write debug pprof file ", stem);
+    if (!WriteAllBytes(profile, bytes.ptr, bytes.len)) {
+      Log::Error("Failed to write debug pprof file ", exportPathPrefix);
       return false;
     }
-    Log::Info(
-        "Successfully wrote ", bytes.len, " bytes to pprof file ", stem, ".zstd.pprof"
-    );
+    Log::Info("Successfully wrote ", bytes.len, " bytes to pprof file ", profilePath);
     if (!rumRecordsJson.empty()) {
-      ScopedHandle rum = create(rumPath);
-      if (!rum.IsValid() || !write(rum, rumRecordsJson.data(), rumRecordsJson.size())) {
-        Log::Error("Failed to write RUM records file ", stem);
+      auto rum = CreateNewDebugFile(rumPath);
+      if (!rum.IsValid() ||
+          !WriteAllBytes(rum, rumRecordsJson.data(), rumRecordsJson.size())) {
+        Log::Error("Failed to write RUM records file ", exportPathPrefix);
         return false;
       }
     }

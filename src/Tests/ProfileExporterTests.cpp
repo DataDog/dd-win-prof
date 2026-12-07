@@ -937,11 +937,11 @@ TEST_F(
   EXPECT_EQ(read(base + ".zstd.pprof"), "historical");
   EXPECT_EQ(read(base + "_123_0000000000.rum-views.json"), "orphan");
   for (int index = 1; index <= 4; ++index) {
-    auto stem = std::format("{}_123_{:010}", base, index);
-    auto bytes = read(stem + ".zstd.pprof");
+    const auto exportPathPrefix = std::format("{}_123_{:010}", base, index);
+    auto bytes = read(exportPathPrefix + ".zstd.pprof");
     ASSERT_FALSE(bytes.empty());
     EXPECT_NE(
-        read(stem + ".rum-views.json").find(std::format("view-{}", index)),
+        read(exportPathPrefix + ".rum-views.json").find(std::format("view-{}", index)),
         std::string::npos
     );
     WriteTestProfile(
