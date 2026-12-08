@@ -50,6 +50,7 @@ class Profiler : public IRumViewContextProvider,
 
   // IRumViewContextProvider implementation
   bool GetCurrentViewContext(RumViewContext& context) const override;
+  bool TrySnapshotCurrentView(RumViewContext& context) const override;
 
   // IRumRecordProvider implementation
   std::string GetApplicationId() const override;

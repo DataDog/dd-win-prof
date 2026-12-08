@@ -416,6 +416,15 @@ bool Profiler::GetCurrentViewContext(RumViewContext& context) const {
   return true;
 }
 
+bool Profiler::TrySnapshotCurrentView(RumViewContext& context) const {
+  std::shared_lock lock(_rumContextMutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return false;
+  }
+  context = _currentRumView;
+  return true;
+}
+
 std::string Profiler::GetApplicationId() const {
   std::shared_lock lock(_rumContextMutex);
   return _rumApplicationId;

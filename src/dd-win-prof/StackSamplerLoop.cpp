@@ -302,25 +302,30 @@ void StackSamplerLoop::CollectOneThreadSample(
 ) {
   StackFrameCollector::CheckLoaderFlags();
 
-  // Suspend the thread AND grab its CONTEXT in one shot. The CONTEXT acts both
-  // as the suspend-fence (per Raymond Chen) and as the unwind seed below, so we
-  // pay for a single GetThreadContext per sample instead of two.
-  // The CONTEXT is ~1.2 KB on x64; we keep a single instance on the stack and
-  // let CaptureStack mutate it in place (RtlVirtualUnwind rewrites the
-  // register state frame-by-frame) instead of copying it.
-  CONTEXT seedContext;
-  if (!_stackFrameCollector.TrySuspendThread(pThreadInfo, seedContext)) {
-    return;
-  }
-
   bool isTruncated = false;
   uint64_t frames[MaxFrameCount];
   uint16_t framesCount = MaxFrameCount;
-  bool isStackCaptured = (_stackFrameCollector.CaptureStack(
-      pThreadInfo->GetOsThreadHandle(), seedContext, frames, framesCount, isTruncated
-  ));
-  // resume the thread before doing any allocation that could cause a deadlock
-  ::ResumeThread(pThreadInfo->GetOsThreadHandle());
+  bool isStackCaptured;
+  {
+    ThreadInfo::StackCaptureScope capture(*pThreadInfo);
+    if (!capture) {
+      return;
+    }
+
+    // The CONTEXT is both the suspend fence and the mutable unwind seed. Take
+    // only one snapshot and resume before releasing capture admission.
+    CONTEXT seedContext;
+    if (!_stackFrameCollector.TrySuspendThread(pThreadInfo, seedContext)) {
+      return;
+    }
+    struct ResumeOnExit {
+      HANDLE handle;
+      ~ResumeOnExit() { ::ResumeThread(handle); }
+    } resume{pThreadInfo->GetOsThreadHandle()};
+    isStackCaptured = _stackFrameCollector.CaptureStack(
+        resume.handle, seedContext, frames, framesCount, isTruncated
+    );
+  }
 
   if (isStackCaptured) {
     // set a null address for the last frame in case of truncated stack

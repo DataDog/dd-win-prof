@@ -44,6 +44,10 @@ class IRumViewContextProvider {
   // Returns true and fills 'context' with a copy of the current view if active.
   // Returns false if no view is currently active.
   virtual bool GetCurrentViewContext(RumViewContext& context) const = 0;
+
+  // Try without waiting for the view lock. True includes a snapshot with no
+  // active view; false means the caller may need a later blocking lookup.
+  virtual bool TrySnapshotCurrentView(RumViewContext&) const { return false; }
 };
 
 class IViewVitalsAccumulator {

@@ -395,6 +395,9 @@ bool UiHangDetector::DispatchCallback(uint64_t generation, uint32_t event) noexc
     }
   } completion{*this};
 
+  // The watchdog's own capture has resumed the UI already. Also drain any
+  // ordinary capture of this thread and keep new ones out through delivery.
+  ThreadInfo::HangCallbackScope captureExclusion(*_pThreadInfo);
   // Keep the guard active while handling and destroying SDK exceptions as well.
   SdkCallbackScope callbackScope;
   try {
@@ -445,7 +448,7 @@ bool IUiHangDetectorRuntime::CaptureThreadStack(
   return collector.CaptureStack(handle, seedContext, frames, framesCount, isTruncated);
 }
 
-bool UiHangDetector::CaptureHangContext() {
+bool UiHangDetector::CaptureHangStack() noexcept try {
   bool isTruncated = false;
   uint16_t framesCount = MaxFrameCount;
   if (!_runtime.CaptureThreadStack(
@@ -461,22 +464,57 @@ bool UiHangDetector::CaptureHangContext() {
   }
 
   _hangFrameCount = framesCount;
-  if (!_pRumViewContextProvider->GetCurrentViewContext(_hangView)) {
-    _hangView = {};
-  }
   return true;
+} catch (...) {
+  // A failed capture must not keep the corresponding event from the SDK.
+  return false;
+}
+
+bool UiHangDetector::EmitHangEndpoint(
+    bool startHang,
+    std::chrono::nanoseconds timestamp,
+    std::chrono::nanoseconds duration,
+    uint64_t generation
+) noexcept {
+  // Reuse the start stack and view on recovery. If no stack was captured at
+  // detection, recovery gets one fresh attempt, still with the same hang ID.
+  bool needsView = _hangFrameCount == 0 && CaptureHangStack();
+  if (needsView && generation != 0) {
+    try {
+      RumViewContext view;
+      if (_pRumViewContextProvider->TrySnapshotCurrentView(view)) {
+        _hangView = std::move(view);
+        needsView = false;
+      }
+    } catch (...) {
+      // Fall back to the normal sample path after notification.
+    }
+  }
+
+  // A hung UI thread may hold the RUM lock. Never let the blocking lookup or
+  // sample publication get in the way of notifying the SDK of this endpoint.
+  const bool dispatched = DispatchCallback(
+      generation, startHang ? WINDOWS_UI_HANG_STARTED : WINDOWS_UI_HANG_ENDED
+  );
+  AddHangSample(startHang, timestamp, duration, needsView);
+  return dispatched;
 }
 
 void UiHangDetector::AddHangSample(
     bool startHang,
     std::chrono::nanoseconds timestamp,
-    std::chrono::nanoseconds duration
+    std::chrono::nanoseconds duration,
+    bool needsView
 ) noexcept try {
-  // Normally both endpoints use the start context. If capture failed at detection,
-  // recovery gets one fresh attempt, still using the same hang ID.
-  if (_hangFrameCount == 0 && !CaptureHangContext()) {
+  if (_hangFrameCount == 0) {
     Log::Debug("UI hang ", startHang ? "start" : "end", " stack capture failed");
     return;
+  }
+  if (needsView) {
+    RumViewContext view;
+    if (_pRumViewContextProvider->GetCurrentViewContext(view)) {
+      _hangView = std::move(view);
+    }
   }
   Sample sample(timestamp, _pThreadInfo, _hangStartCallstack.data(), _hangFrameCount);
   sample.SetRumViewContext(RumViewContext(_hangView));
@@ -610,8 +648,7 @@ void UiHangDetector::WatchdogLoop() {
           // we assume that the hang started AFTER the last non-hang check
           // --> it is overcounting at most of 1/2 tick
           _initialHangDuration = now - _lastNoHangTimestamp;
-          AddHangSample(true, now, _initialHangDuration);
-          if (DispatchCallback(detectionGeneration, WINDOWS_UI_HANG_STARTED)) {
+          if (EmitHangEndpoint(true, now, _initialHangDuration, detectionGeneration)) {
             startedCallbackGeneration = detectionGeneration;
           }
         } else {
@@ -631,9 +668,8 @@ void UiHangDetector::WatchdogLoop() {
           timestamp = _hangDetectionTimestamp + 1ns;
         }
         std::chrono::nanoseconds hangDuration = timestamp - _hangDetectionTimestamp;
-        AddHangSample(false, timestamp, hangDuration);
-        DispatchCallback(
-            std::exchange(startedCallbackGeneration, 0), WINDOWS_UI_HANG_ENDED
+        EmitHangEndpoint(
+            false, timestamp, hangDuration, std::exchange(startedCallbackGeneration, 0)
         );
 
         // The hook already cleared the sampled marker at timestamp. Retire the

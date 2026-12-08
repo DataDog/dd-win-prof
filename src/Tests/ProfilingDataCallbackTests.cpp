@@ -19,6 +19,7 @@
 #include "ProfileExporter.h"
 #include "ProfileTestOutput.h"
 #include "Profiler.h"
+#include "ProfilingConstants.h"
 #include "SdkCallbackScope.h"
 #include "internal/dd-win-rum-private.h"
 #include "pch.h"
@@ -301,11 +302,15 @@ struct HangReentryContext {
   ReentrantCallsContext calls;
   std::latch allowReentry{1};
   std::promise<void> done;
+  bool sawStart = false;  // watchdog only
 };
 
 void DD_WIN_PROF_CALL ReentrantHangCallback(uint64_t, uint32_t event, void* userData) {
   if (event == WINDOWS_UI_HANG_STARTED) {
     auto& context = *static_cast<HangReentryContext*>(userData);
+    if (std::exchange(context.sawStart, true)) {
+      return;
+    }
     context.allowReentry.wait();
     CallLifecycleApis(context.calls);
     context.done.set_value();
@@ -1026,8 +1031,25 @@ TEST_F(ProfilingDataCallbackTests, LifecycleCallsFailFromWatchdogWhileLockHeld) 
   ASSERT_TRUE(MonitorWindowHangs(window));
   ASSERT_TRUE(RegisterWindowsUIHangCallback(ReentrantHangCallback, &context));
 
-  // Withhold the message pump to trigger detection. The barrier ensures all
-  // reentry calls run while another thread holds the lifecycle lock.
+  // Retire the initial probe even if it committed a hang before registration.
+  // Leave the next probe queued to guarantee a post-registration detection.
+  const UINT probe = ::RegisterWindowMessageW(dd_win_prof::kHangProbeMessageName);
+  const auto deadline = ::GetTickCount64() + 10'000;
+  bool acknowledged = false;
+  MSG message{};
+  while (probe != 0 && !acknowledged) {
+    acknowledged = ::PeekMessageW(&message, window, probe, probe, PM_REMOVE) != FALSE;
+    const auto now = ::GetTickCount64();
+    if (acknowledged || now >= deadline ||
+        ::MsgWaitForMultipleObjectsEx(
+            0, nullptr, static_cast<DWORD>(deadline - now), QS_POSTMESSAGE, 0
+        ) != WAIT_OBJECT_0) {
+      break;
+    }
+  }
+  EXPECT_TRUE(acknowledged);
+
+  // Release the callback only once another thread holds the lifecycle lock.
   auto lifecycle = LockLifecycle();
   context.allowReentry.count_down();
   const auto status = done.wait_for(std::chrono::seconds(10));

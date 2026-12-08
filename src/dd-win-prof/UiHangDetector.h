@@ -121,12 +121,19 @@ class UiHangDetector : public IUiHangDetector {
   void ProcessMessage(const MSG& message);
   void WatchdogLoop();
   bool PostProbeMessage();
-  bool CaptureHangContext();
+  bool CaptureHangStack() noexcept;
   void ClearHang();
+  bool EmitHangEndpoint(
+      bool startHang,
+      std::chrono::nanoseconds timestamp,
+      std::chrono::nanoseconds duration,
+      uint64_t generation
+  ) noexcept;
   void AddHangSample(
       bool startHang,
       std::chrono::nanoseconds timestamp,
-      std::chrono::nanoseconds duration
+      std::chrono::nanoseconds duration,
+      bool needsView
   ) noexcept;
   bool DispatchCallback(uint64_t generation, uint32_t event) noexcept;
 

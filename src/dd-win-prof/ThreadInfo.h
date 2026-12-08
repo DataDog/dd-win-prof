@@ -15,6 +15,35 @@ class ThreadInfo {
  public:
   ThreadInfo(uint32_t tid, HANDLE hThread);
 
+  // The sampler never waits for a callback. Keep admission only through the
+  // matching ResumeThread, not through sample publication or RUM lookup.
+  class StackCaptureScope {
+   public:
+    explicit StackCaptureScope(ThreadInfo& thread) noexcept;
+    ~StackCaptureScope();
+    StackCaptureScope(const StackCaptureScope&) = delete;
+    StackCaptureScope& operator=(const StackCaptureScope&) = delete;
+    explicit operator bool() const noexcept { return _admitted; }
+
+   private:
+    ThreadInfo& _thread;
+    bool _admitted;
+  };
+
+  // The single watchdog closes admission, drains any admitted sampler, and
+  // then calls the SDK without holding a mutex. The detector and sampler both
+  // own this ThreadInfo through their shared references.
+  class HangCallbackScope {
+   public:
+    explicit HangCallbackScope(ThreadInfo& thread) noexcept;
+    ~HangCallbackScope();
+    HangCallbackScope(const HangCallbackScope&) = delete;
+    HangCallbackScope& operator=(const HangCallbackScope&) = delete;
+
+   private:
+    ThreadInfo& _thread;
+  };
+
   uint32_t GetThreadId() const { return _tid; }
   inline HANDLE GetOsThreadHandle() const { return _hThread; }
 
@@ -110,6 +139,11 @@ class ThreadInfo {
   }
 
  private:
+  friend class UiHangDetectorSessionTests;
+
+  enum CaptureState : unsigned { CaptureActive = 1, CallbackPending = 2 };
+  std::atomic<unsigned> _captureState{0};
+
   // we don't handle the case where a thread ID is reused by the OS after a thread has
   // exited so only keep track of the OS thread ID
   uint32_t _tid;
