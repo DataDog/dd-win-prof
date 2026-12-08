@@ -19,6 +19,7 @@
 #include "ProfileExporter.h"
 #include "ProfileTestOutput.h"
 #include "Profiler.h"
+#include "SdkCallbackScope.h"
 #include "internal/dd-win-rum-private.h"
 #include "pch.h"
 
@@ -246,6 +247,7 @@ struct ReentrantCallsContext {
   bool otherThreadInsideCallback = true;
   bool setupRejected = false;
   bool registrationRejected = false;
+  bool hangRegistrationRejected = false;
   bool startRejected = false;
   bool monitorRejected = false;
   bool stopReturned = false;
@@ -253,16 +255,15 @@ struct ReentrantCallsContext {
 };
 
 void CallLifecycleApis(ReentrantCallsContext& context) {
-  context.insideCallback = ProfileExporter::IsInsideProfilingCallback();
+  context.insideCallback = SdkCallbackScope::IsActive();
   context.otherThreadInsideCallback =
-      std::async(std::launch::async, [] {
-        return ProfileExporter::IsInsideProfilingCallback();
-      }).get();
+      std::async(std::launch::async, [] { return SdkCallbackScope::IsActive(); }).get();
   ProfilerConfig config{};
   config.size = sizeof(config);
   config.noEnvVars = true;
   context.setupRejected = !SetupProfiler(&config);
   context.registrationRejected = !SetupProfilingDataCallback(nullptr, nullptr);
+  context.hangRegistrationRejected = !RegisterWindowsUIHangCallback(nullptr, nullptr);
   context.startRejected = !StartProfiler();
   context.monitorRejected = !MonitorWindowHangs(nullptr);
   StopProfiler();
@@ -274,6 +275,7 @@ void ExpectLifecycleCallsRejected(const ReentrantCallsContext& context) {
   EXPECT_FALSE(context.otherThreadInsideCallback);
   EXPECT_TRUE(context.setupRejected);
   EXPECT_TRUE(context.registrationRejected);
+  EXPECT_TRUE(context.hangRegistrationRejected);
   EXPECT_TRUE(context.startRejected);
   EXPECT_TRUE(context.monitorRejected);
   EXPECT_TRUE(context.stopReturned);
@@ -295,13 +297,28 @@ ReentrantPeriodicCallback(const ProfilingData* data, void* userData) {
   }
 }
 
+struct HangReentryContext {
+  ReentrantCallsContext calls;
+  std::latch allowReentry{1};
+  std::promise<void> done;
+};
+
+void DD_WIN_PROF_CALL ReentrantHangCallback(uint64_t, uint32_t event, void* userData) {
+  if (event == WINDOWS_UI_HANG_STARTED) {
+    auto& context = *static_cast<HangReentryContext*>(userData);
+    context.allowReentry.wait();
+    CallLifecycleApis(context.calls);
+    context.done.set_value();
+  }
+}
+
 struct CallbackFlagContext {
   bool insideCallback = false;
 };
 
 void DD_WIN_PROF_CALL ThrowingCallback(const ProfilingData*, void* userData) {
   static_cast<CallbackFlagContext*>(userData)->insideCallback =
-      ProfileExporter::IsInsideProfilingCallback();
+      SdkCallbackScope::IsActive();
   throw std::runtime_error("callback failure");
 }
 
@@ -949,7 +966,7 @@ TEST_F(ProfilingDataCallbackTests, LifecycleCallsFailFromFinalCallback) {
 
   ExpectLifecycleCallsRejected(context);
   EXPECT_FALSE(profiler->IsStarted());
-  EXPECT_FALSE(ProfileExporter::IsInsideProfilingCallback());
+  EXPECT_FALSE(SdkCallbackScope::IsActive());
   EXPECT_EQ(profiler->GetProfilingDataCallback(), ReentrantFinalCallback);
   EXPECT_EQ(Profiler::GetConfiguration()->GetVersion(), "committed-version");
   EXPECT_TRUE(SetupProfilingDataCallback(nullptr, nullptr));
@@ -980,6 +997,46 @@ TEST_F(ProfilingDataCallbackTests, LifecycleCallsFailFromPeriodicCallback) {
   EXPECT_FALSE(profiler->IsStarted());
   EXPECT_EQ(profiler->GetProfilingDataCallback(), ReentrantPeriodicCallback);
   EXPECT_TRUE(SetupProfilingDataCallback(nullptr, nullptr));
+}
+
+TEST_F(ProfilingDataCallbackTests, LifecycleCallsFailFromWatchdogWhileLockHeld) {
+  HangReentryContext context;
+  auto done = context.done.get_future();
+  auto window = ::CreateWindowExW(
+      0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr
+  );
+  ASSERT_NE(window, nullptr);
+  struct Cleanup {
+    HWND window;
+    ~Cleanup() {
+      if (Profiler::GetInstance()->IsStarted()) {
+        StopProfiler();
+      }
+      ::DestroyWindow(window);
+    }
+  } cleanup{window};
+  ASSERT_TRUE(profiler->AddCurrentThread());
+  ASSERT_TRUE(SetupProfilingDataCallback(CountCallback, nullptr));
+  ProfilerConfig config{};
+  config.size = sizeof(config);
+  config.noEnvVars = true;
+  config.uploadIntervalSeconds = 3600;
+  ASSERT_TRUE(SetupProfiler(&config));
+  ASSERT_TRUE(StartProfiler());
+  ASSERT_TRUE(MonitorWindowHangs(window));
+  ASSERT_TRUE(RegisterWindowsUIHangCallback(ReentrantHangCallback, &context));
+
+  // Withhold the message pump to trigger detection. The barrier ensures all
+  // reentry calls run while another thread holds the lifecycle lock.
+  auto lifecycle = LockLifecycle();
+  context.allowReentry.count_down();
+  const auto status = done.wait_for(std::chrono::seconds(10));
+  EXPECT_EQ(status, std::future_status::ready);
+  EXPECT_TRUE(profiler->IsStarted());
+  lifecycle.unlock();
+  if (status == std::future_status::ready) {
+    ExpectLifecycleCallsRejected(context.calls);
+  }
 }
 
 TEST_F(ProfilingDataCallbackTests, OtherThreadsAreRejectedWhileRunningAndWaitForStop) {
@@ -1034,6 +1091,7 @@ TEST_F(ProfilingDataCallbackTests, OtherThreadsAreRejectedWhileRunningAndWaitFor
 TEST_F(ProfilingDataCallbackTests, MissingProfilerRejectsRegistration) {
   profiler.reset();
   EXPECT_FALSE(SetupProfilingDataCallback(nullptr, nullptr));
+  EXPECT_FALSE(RegisterWindowsUIHangCallback(nullptr, nullptr));
   profiler = std::make_unique<Profiler>();
 }
 
@@ -1086,15 +1144,15 @@ TEST(ProfilingDataExportTests, CallbackFlagIsSetOnlyDuringCallbackEvenWhenItThro
   ProfileExporter exporter(&config, types, nullptr, ThrowingCallback, &context);
   ASSERT_TRUE(exporter.Initialize());
 
-  EXPECT_FALSE(ProfileExporter::IsInsideProfilingCallback());
+  EXPECT_FALSE(SdkCallbackScope::IsActive());
   EXPECT_FALSE(exporter.Export());
   EXPECT_TRUE(context.insideCallback);
-  EXPECT_FALSE(ProfileExporter::IsInsideProfilingCallback());
+  EXPECT_FALSE(SdkCallbackScope::IsActive());
 
   context.insideCallback = false;
   EXPECT_EQ(exporter.ExportFinal(), FinalExportStatus::CallbackFailed);
   EXPECT_TRUE(context.insideCallback);
-  EXPECT_FALSE(ProfileExporter::IsInsideProfilingCallback());
+  EXPECT_FALSE(SdkCallbackScope::IsActive());
   exporter.Cleanup();
 }
 

@@ -9,8 +9,8 @@
 
 #include "Log.h"
 #include "OsSpecificApi.h"
-#include "ProfileExporter.h"
 #include "ProfilingConstants.h"
+#include "SdkCallbackScope.h"
 #include "pch.h"
 
 Profiler* Profiler::_this = nullptr;
@@ -27,20 +27,21 @@ Profiler::~Profiler() {
 }
 
 namespace {
-// StopProfiling holds _lifecycleMutex while it runs the final export on its own thread
-// and while it waits for the exporter thread to finish a periodic export. A call from
-// the callback must therefore fail before taking the lock instead of deadlocking.
-bool IsCalledFromProfilingCallback(const char* api) {
-  if (!ProfileExporter::IsInsideProfilingCallback()) {
+// Stop and unregister can drain SDK callbacks with the lifecycle lock held.
+bool IsCalledFromSdkCallback(const char* api) noexcept {
+  if (!SdkCallbackScope::IsActive()) {
     return false;
   }
-  Log::Error(api, " cannot be called from the profiling callback.");
+  try {
+    Log::Error(api, " cannot be called from an SDK callback.");
+  } catch (...) {
+  }
   return true;
 }
 }  // namespace
 
 bool Profiler::Setup(const ProfilerConfig* pSettings) {
-  if (IsCalledFromProfilingCallback("SetupProfiler()")) {
+  if (IsCalledFromSdkCallback("SetupProfiler()")) {
     return false;
   }
 
@@ -70,7 +71,7 @@ bool Profiler::SetProfilingDataCallback(
     return false;
   }
 
-  if (IsCalledFromProfilingCallback("SetupProfilingDataCallback()")) {
+  if (IsCalledFromSdkCallback("SetupProfilingDataCallback()")) {
     return false;
   }
 
@@ -100,7 +101,7 @@ ProfileDeliveryMode Profiler::GetDeliveryMode() const {
 }
 
 bool Profiler::StartProfiling() {
-  if (IsCalledFromProfilingCallback("StartProfiler()")) {
+  if (IsCalledFromSdkCallback("StartProfiler()")) {
     return false;
   }
 
@@ -162,7 +163,7 @@ bool Profiler::StartProfiling() {
 }
 
 bool Profiler::MonitorWindowHangs(HWND hWnd) {
-  if (IsCalledFromProfilingCallback("MonitorWindowHangs()")) {
+  if (IsCalledFromSdkCallback("MonitorWindowHangs()")) {
     return false;
   }
 
@@ -183,8 +184,20 @@ bool Profiler::MonitorWindowHangs(HWND hWnd) {
   return _pSession->MonitorWindowHangs(hWnd, _hangProbeMessageId);
 }
 
+bool Profiler::RegisterWindowsUIHangCallback(
+    WindowsUIHangCallback callback, void* userData
+) {
+  if (IsCalledFromSdkCallback("RegisterWindowsUIHangCallback()")) {
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(_lifecycleMutex);
+  return _pSession != nullptr &&
+         _pSession->RegisterWindowsUIHangCallback(callback, userData);
+}
+
 void Profiler::StopProfiling(bool shutdownOngoing) {
-  if (IsCalledFromProfilingCallback("StopProfiler()")) {
+  if (IsCalledFromSdkCallback("StopProfiler()")) {
     return;
   }
 

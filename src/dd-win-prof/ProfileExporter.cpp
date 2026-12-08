@@ -12,6 +12,7 @@
 #include "Log.h"
 #include "OsSpecificApi.h"
 #include "ScopedHandle.h"
+#include "SdkCallbackScope.h"
 #include "Uuid.h"
 #include "version.h"
 
@@ -78,21 +79,6 @@ void LogFinalExportException() noexcept {
     }
   }
 }
-
-// Per thread: only the thread running the callback must not wait for the lifecycle
-// lock; other threads can.
-thread_local bool insideProfilingCallback = false;
-
-class ProfilingCallbackScope {
- public:
-  ProfilingCallbackScope() {
-    assert(!insideProfilingCallback && "profiling callbacks do not nest");
-    insideProfilingCallback = true;
-  }
-  ~ProfilingCallbackScope() { insideProfilingCallback = false; }
-  ProfilingCallbackScope(const ProfilingCallbackScope&) = delete;
-  ProfilingCallbackScope& operator=(const ProfilingCallbackScope&) = delete;
-};
 }  // namespace
 
 const char* ToString(FinalExportStatus status) noexcept {
@@ -124,8 +110,6 @@ bool IsExportSuccessful(FinalExportStatus status) noexcept {
          status == FinalExportStatus::LocalWriteFailed ||
          status == FinalExportStatus::NotExported;
 }
-
-bool ProfileExporter::IsInsideProfilingCallback() { return insideProfilingCallback; }
 
 ProfileExporter::ProfileExporter(
     Configuration* config,
@@ -495,7 +479,7 @@ bool ProfileExporter::Add(std::shared_ptr<Sample> const& sample) {
 }
 
 bool ProfileExporter::DeliverProfilingData(const ProfilingData& data) {
-  ProfilingCallbackScope callbackScope;
+  SdkCallbackScope callbackScope;
   try {
     _profilingDataCallback(&data, _profilingDataCallbackUserData);
     return true;

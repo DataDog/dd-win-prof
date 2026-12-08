@@ -176,6 +176,13 @@ class FakeDetector final : public IUiHangDetector {
     _events.push_back("detector.MonitorWindowHangs");
     return std::exchange(_monitorFault, Fault::None) == Fault::None;
   }
+  bool RegisterCallback(WindowsUIHangCallback, void*) override {
+    _events.push_back("detector.RegisterCallback");
+    return true;
+  }
+  void CloseCallbackAdmission() noexcept override {
+    _events.push_back("detector.CloseCallbackAdmission");
+  }
   void Stop() noexcept override { _events.push_back("detector.Stop"); }
 
  private:
@@ -297,6 +304,8 @@ void DD_WIN_PROF_CALL RecordCallback(const ProfilingData* data, void* userData) 
     ++recorder.finalCallbacks;
   }
 }
+
+void DD_WIN_PROF_CALL IgnoreHangCallback(uint64_t, uint32_t, void*) {}
 
 class ScopedEnvironmentVariable {
  public:
@@ -582,8 +591,17 @@ TEST_F(ProfilingSessionTests, RealComponentsOfSequentialSessionsShareOnlyProcess
 
   Recorder first;
   auto firstSession = CreateSession(first);
+  EXPECT_FALSE(
+      firstSession->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr)
+  );
+  EXPECT_FALSE(firstSession->RegisterWindowsUIHangCallback(nullptr, nullptr));
   ASSERT_TRUE(firstSession->Start());
+  EXPECT_FALSE(
+      firstSession->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr)
+  );
+  EXPECT_FALSE(firstSession->RegisterWindowsUIHangCallback(nullptr, nullptr));
   ASSERT_TRUE(firstSession->MonitorWindowHangs(hWnd, ProbeMessageId()));
+  ASSERT_TRUE(firstSession->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr));
   // a shutdown stop skips the final export
   firstSession->Stop(true);
   const auto firstId = firstSession->Id();
@@ -595,7 +613,16 @@ TEST_F(ProfilingSessionTests, RealComponentsOfSequentialSessionsShareOnlyProcess
   auto secondSession = CreateSession(second);
   ASSERT_TRUE(secondSession->Start());
   EXPECT_NE(secondSession->Id(), firstId);
+  EXPECT_FALSE(secondSession->RegisterWindowsUIHangCallback(nullptr, nullptr));
   ASSERT_TRUE(secondSession->MonitorWindowHangs(hWnd, ProbeMessageId()));
+  EXPECT_TRUE(
+      secondSession->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr)
+  );
+  EXPECT_FALSE(
+      secondSession->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr)
+  );
+  EXPECT_TRUE(secondSession->RegisterWindowsUIHangCallback(nullptr, nullptr));
+  EXPECT_TRUE(secondSession->RegisterWindowsUIHangCallback(nullptr, nullptr));
   EXPECT_FALSE(secondSession->MonitorWindowHangs(hWnd, ProbeMessageId()));
   secondSession->Stop();
 
@@ -823,6 +850,7 @@ TEST_F(ProfilingSessionTests, StopReleasesInReverseOrderAfterFinalExport) {
   session->Stop();
   EXPECT_FALSE(session->IsRunning());
   const Events stopped = {
+      "detector.CloseCallbackAdmission",
       "sampler.Stop",
       "~sampler",
       "detector.Stop",
@@ -849,7 +877,7 @@ TEST_F(ProfilingSessionTests, ShutdownStopSignalsCollectorFirst) {
   EXPECT_EQ(
       _factory.events,
       Join(
-          {{"collector.SignalShutdown"},
+          {{"detector.CloseCallbackAdmission", "collector.SignalShutdown"},
            kReleasedSampler,
            {"detector.Stop",
             "~detector",
@@ -871,7 +899,8 @@ TEST_F(ProfilingSessionTests, DestructionWithoutStopDiscardsSamples) {
   EXPECT_EQ(
       _factory.events,
       Join(
-          {kReleasedSampler,
+          {{"detector.CloseCallbackAdmission"},
+           kReleasedSampler,
            {"detector.Stop", "~detector"},
            kDiscardedCollectorAndExporter}
       )
@@ -905,6 +934,8 @@ TEST_F(ProfilingSessionTests, FailedMonitoringReleasesDetectorAndCanBeRetried) {
 
   _factory.faults.monitorWindow = Fault::ReturnFalse;
   EXPECT_FALSE(session->MonitorWindowHangs(_fakeWindow, kFakeProbeMessageId));
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr));
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(nullptr, nullptr));
   EXPECT_EQ(
       _factory.events,
       (Events{"CreateDetector", "detector.MonitorWindowHangs", "~detector"})
@@ -915,4 +946,15 @@ TEST_F(ProfilingSessionTests, FailedMonitoringReleasesDetectorAndCanBeRetried) {
   // a second window is refused without creating a detector
   EXPECT_FALSE(session->MonitorWindowHangs(_fakeWindow, kFakeProbeMessageId));
   EXPECT_EQ(_factory.events, (Events{"CreateDetector", "detector.MonitorWindowHangs"}));
+  EXPECT_TRUE(session->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr));
+  EXPECT_TRUE(session->RegisterWindowsUIHangCallback(nullptr, nullptr));
+  EXPECT_EQ(
+      _factory.events,
+      (Events{
+          "CreateDetector",
+          "detector.MonitorWindowHangs",
+          "detector.RegisterCallback",
+          "detector.RegisterCallback"
+      })
+  );
 }

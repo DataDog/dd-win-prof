@@ -76,7 +76,7 @@ class ISessionComponentFactory {
 // Stop order: sampler -> detector -> collector (final export) -> exporter -> providers.
 // Every worker is joined before its owner is destroyed.
 //
-// Not thread-safe: Profiler serializes Start, MonitorWindowHangs and Stop.
+// Not thread-safe: Profiler serializes Start, monitoring, registration and Stop.
 class ProfilingSession {
  public:
   // Process state used by the session; it must outlive the session.
@@ -102,6 +102,7 @@ class ProfilingSession {
   bool Start();
   // At most one successful call per session.
   bool MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId);
+  bool RegisterWindowsUIHangCallback(WindowsUIHangCallback callback, void* userData);
   // Stops every component and runs the final export. Ignored if not running.
   void Stop(bool shutdownOngoing = false);
 

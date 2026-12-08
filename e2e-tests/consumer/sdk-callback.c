@@ -18,6 +18,8 @@ _Static_assert(
         offsetof(ProfilingData, reserved) + sizeof(((ProfilingData*)0)->reserved),
     "ProfilingData must not have implicit tail padding"
 );
+_Static_assert(WINDOWS_UI_HANG_STARTED == 1, "wrong hang-start event");
+_Static_assert(WINDOWS_UI_HANG_ENDED == 2, "wrong hang-end event");
 
 typedef struct CallbackContext {
   uint8_t* bytes;
@@ -59,6 +61,21 @@ CaptureProfile(const ProfilingData* data, void* user_data) {
   context->size = data->pprof_size;
 }
 
+static void DD_WIN_PROF_CALL
+OnWindowHang(uint64_t hang_id, uint32_t event, void* user_data) {
+  (void)hang_id;
+  (void)event;
+  (void)user_data;
+}
+
+static int CheckHangRegistration(HWND window) {
+  return window != NULL && !RegisterWindowsUIHangCallback(OnWindowHang, NULL) &&
+         !RegisterWindowsUIHangCallback(NULL, NULL) && MonitorWindowHangs(window) &&
+         RegisterWindowsUIHangCallback(OnWindowHang, NULL) &&
+         !RegisterWindowsUIHangCallback(OnWindowHang, NULL) &&
+         RegisterWindowsUIHangCallback(NULL, NULL);
+}
+
 int main(void) {
   CallbackContext context = {0};
   ProfilerConfig config = {0};
@@ -76,7 +93,19 @@ int main(void) {
     SetupProfilingDataCallback(NULL, NULL);
     return 1;
   }
+  HWND window = CreateWindowExW(
+      0, L"STATIC", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL
+  );
+  int hang_registration_ok = CheckHangRegistration(window);
   StopProfiler();
+  if (window != NULL) {
+    DestroyWindow(window);
+  }
+  hang_registration_ok =
+      hang_registration_ok && !RegisterWindowsUIHangCallback(NULL, NULL);
+  if (!hang_registration_ok) {
+    fprintf(stderr, "C UI hang callback registration validation failed\n");
+  }
   if (!SetupProfilingDataCallback(NULL, NULL)) {
     fprintf(stderr, "Failed to unregister C callback\n");
     free(context.bytes);
@@ -94,5 +123,5 @@ int main(void) {
     fprintf(stderr, "C callback result validation failed\n");
     return 1;
   }
-  return 0;
+  return hang_registration_ok ? 0 : 1;
 }

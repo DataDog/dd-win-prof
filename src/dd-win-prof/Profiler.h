@@ -26,6 +26,7 @@ class Profiler : public IRumViewContextProvider,
   bool Setup(const ProfilerConfig* pSettings);
   bool StartProfiling();
   bool MonitorWindowHangs(HWND hWnd);
+  bool RegisterWindowsUIHangCallback(WindowsUIHangCallback callback, void* userData);
   void StopProfiling(bool shutdownOngoing = false);
 
   [[nodiscard]] bool SetProfilingDataCallback(

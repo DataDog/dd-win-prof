@@ -35,9 +35,10 @@ typedef struct ProfilingData {
 } ProfilingData;
 
 // Periodic calls run on the exporter thread; final export runs on the stopping thread.
-// Do not block. Lifecycle and registration APIs called from this callback fail without
-// effect, including StopProfiler, which returns without stopping.
-// Callbacks must not throw or let exceptions cross this C boundary.
+// SDK callbacks must return promptly and must not throw across this C boundary.
+// Do not wait on the monitored UI thread or on work that could be blocked in a
+// lifecycle or unregister call. Direct lifecycle and registration calls from either
+// SDK callback fail without effect; StopProfiler returns without stopping.
 // Preparation errors can follow a delivered profile. Failed deliveries are not retried.
 // Errors do not stop profiling.
 typedef void(DD_WIN_PROF_CALL* ProfilingDataCallback)(
@@ -55,7 +56,7 @@ typedef struct _RumViewValues {
 } RumViewValues;
 
 // Register while stopped: waits for an in-progress start or stop, and fails while the
-// profiler runs or from the profiling callback. A non-null callback may use
+// profiler runs or from an SDK callback. A non-null callback may use
 // a null context. (NULL, NULL) unregisters and restores HTTP delivery; (NULL, non-NULL)
 // is rejected without changing the current registration.
 // Registration survives setup and stop/start. Failure preserves the previous callback.
@@ -66,6 +67,29 @@ typedef struct _RumViewValues {
 // destroy user_data. Retaining callers must copy pprof_bytes before returning.
 DD_WIN_PROF_API bool DD_WIN_PROF_CALL
 SetupProfilingDataCallback(ProfilingDataCallback callback, void* user_data);
+
+enum {
+  WINDOWS_UI_HANG_STARTED = 1,
+  WINDOWS_UI_HANG_ENDED = 2,
+};
+
+// Called serially on the watchdog. STARTED marks threshold detection; ENDED marks
+// the UI thread's acknowledgment. Both carry the same numeric ID as matching pprof
+// samples. An active hang is not replayed or synthetically ended.
+// The SDK callback restrictions above also apply here.
+typedef void(DD_WIN_PROF_CALL* WindowsUIHangCallback)(
+    uint64_t hang_id, uint32_t event, void* user_data
+);
+
+// Available only after successful MonitorWindowHangs in the current session.
+// A non-null callback claims an empty slot and may use a null context.
+// (NULL, NULL) unregisters and waits for admitted delivery, even if already empty.
+// Other calls fail without changing the slot. Unregister leaves monitoring active.
+// The profiler never owns user_data; it is safe to free after successful unregister
+// or explicit StopProfiler returns outside an SDK callback. Registration does not
+// survive stop/start.
+DD_WIN_PROF_API bool DD_WIN_PROF_CALL
+RegisterWindowsUIHangCallback(WindowsUIHangCallback callback, void* user_data);
 
 // Set stable RUM session context. Safe to call from any thread.
 // application_id: write-once per process. First non-empty value is stored

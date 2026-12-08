@@ -222,15 +222,18 @@ bool ProfilingSession::MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId) {
   return true;
 }
 
+bool ProfilingSession::RegisterWindowsUIHangCallback(
+    WindowsUIHangCallback callback, void* userData
+) {
+  return _isRunning && _pUiHangDetector != nullptr &&
+         _pUiHangDetector->RegisterCallback(callback, userData);
+}
+
 void ProfilingSession::Stop(bool shutdownOngoing) {
   if (!std::exchange(_isRunning, false)) {
     return;
   }
 
-  // no periodic export once the process is shutting down
-  if (shutdownOngoing) {
-    _pSamplesCollector->SignalShutdown();
-  }
   TearDown(shutdownOngoing ? Release::ShutdownStop : Release::Stop);
 }
 
@@ -239,6 +242,14 @@ void ProfilingSession::Stop(bool shutdownOngoing) {
 void ProfilingSession::TearDown(Release release) {
   const bool isStop = (release == Release::Stop) || (release == Release::ShutdownStop);
   const bool shutdownOngoing = (release == Release::ShutdownStop);
+
+  if (_pUiHangDetector != nullptr) {
+    _pUiHangDetector->CloseCallbackAdmission();
+  }
+  // no periodic export once the process is shutting down
+  if (shutdownOngoing) {
+    _pSamplesCollector->SignalShutdown();
+  }
 
   // Stop the sampler before the UI hang detector: an active hang must keep
   // suppressing wait samples until sampling ends, and detector teardown resets the

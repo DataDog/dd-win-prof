@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <thread>
 
@@ -13,6 +14,7 @@
 #include "StackFrameCollector.h"
 #include "ThreadList.h"
 #include "UiHangProvider.h"
+#include "internal/dd-win-rum-private.h"
 #include "pch.h"
 
 // Runtime services used by UiHangDetector. Tests provide their own implementation to
@@ -64,6 +66,9 @@ class IUiHangDetector {
   virtual ~IUiHangDetector() = default;
 
   virtual bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noexcept = 0;
+  virtual bool RegisterCallback(WindowsUIHangCallback callback, void* userData) = 0;
+  // Close without waiting: Stop joins the watchdog after the sampler has stopped.
+  virtual void CloseCallbackAdmission() noexcept = 0;
   virtual void Stop() noexcept = 0;
 };
 
@@ -91,6 +96,8 @@ class UiHangDetector : public IUiHangDetector {
   ~UiHangDetector() noexcept override;
 
   bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noexcept override;
+  bool RegisterCallback(WindowsUIHangCallback callback, void* userData) override;
+  void CloseCallbackAdmission() noexcept override;
   void Stop() noexcept override;
 
  private:
@@ -120,7 +127,8 @@ class UiHangDetector : public IUiHangDetector {
       bool startHang,
       std::chrono::nanoseconds timestamp,
       std::chrono::nanoseconds duration
-  );
+  ) noexcept;
+  bool DispatchCallback(uint64_t generation, uint32_t event) noexcept;
 
  private:
   enum class WatchdogState : uint8_t {
@@ -155,6 +163,16 @@ class UiHangDetector : public IUiHangDetector {
   // lets the watchdog exit on its next timeout if signaling the stop event fails
   std::atomic<bool> _stopRequested;
   bool _isStopped;
+
+  // Registration is serialized by Profiler. The watchdog uses only this gate,
+  // nested inside _instanceMutex when committing detection against the hook.
+  std::mutex _callbackMutex;
+  std::condition_variable _callbackDrained;
+  WindowsUIHangCallback _callback{nullptr};
+  void* _callbackUserData{nullptr};
+  uint64_t _callbackGeneration{0};
+  bool _callbackInFlight{false};
+  bool _callbackAdmissionClosed{false};
 
   // read/write by the watchdog thread and write by the hook
   std::atomic<bool> _isProcessed;
