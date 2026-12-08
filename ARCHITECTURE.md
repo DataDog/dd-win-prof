@@ -43,7 +43,7 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 **`ProfilingSession.cpp/.h`** - The components of one run, created by Start and destroyed by Stop
 - Owns the configuration and callback snapshots, the providers, `ProfileExporter`, `SamplesCollector`, `StackSamplerLoop`, and the optional `UiHangDetector`
 - Start creates providers, exporter, collector and sampler, then starts the collector workers and the sampler thread; a failure releases them in reverse order without final export
-- Stop order: UI hang detector, sampler, collector with the final export, exporter, providers
+- Stop order: sampler, UI hang detector, collector with the final export, exporter, providers. An active hang therefore suppresses wait accounting until sampling ends.
 
 ### Thread Management
 
@@ -54,6 +54,7 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 
 **`ThreadInfo.cpp/.h`** - Per-thread state tracking
 - Stores thread ID, OS handle, name, CPU consumption, and timestamps
+- Stores the atomic current hang ID (zero when responsive). The detector publishes it at detection and clears it on acknowledgement or teardown. The sampler snapshots it once per thread sample.
 - Tracks CPU usage over time for delta calculations
 - Manages walltime sampling timestamps (WIP)
 - Uses `ScopedHandle` for automatic handle cleanup
@@ -106,6 +107,27 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 - Provides offset mapping for different sample types values
 - Ensures consistent value type definitions across providers
 
+### UI hang detection
+
+`UiHangDetector` monitors one window per profiling session.
+Its `DD_UI_Hang` watchdog posts a session-tagged probe; a hook observes when the UI
+thread removes it. A probe pending for at least 96 ms starts an episode. Probes from
+previous sessions do not acknowledge the current one.
+
+`UiHangProvider` emits `UIHang=true` at detection and `UIHang=false` at recovery.
+The first event charges time since the last non-hung check; the second charges
+time from detection to acknowledgement. Only these events carry `ui-hang-time`.
+Both use the raw stack and RUM view captured at detection. If the start capture
+fails, its event is missing; recovery tries a fresh capture under the same ID.
+
+The numeric `hang id` starts at 1 and increases across exports and sessions in
+one process. Both events and the hung thread's ordinary CPU/wall samples carry
+it; other samples omit it. The same snapshot suppresses ordinary `wait-time` while
+the ID is active. Samples before detection aren't labeled; a sample racing a
+boundary can fall on either side. An intermediate export can contain only labeled
+ordinary samples for that hang. Stopping or exiting during a hang does not
+manufacture a recovery event or charge the remaining duration.
+
 ### Sample Data Structure
 
 **`Sample.cpp/.h`** - Individual sample representation
@@ -114,6 +136,9 @@ This is a Windows native profiler that performs CPU sampling and exports profile
   - `_callstack` - Vector of instruction pointer addresses (max 256)
   - `_values` - Metrics values (CPU time, sample count, etc.)
   - `_threadInfo` - Associated thread information
+  - `_rumViewContext` - RUM view ID and name captured for the sample
+  - `_uiHangSampleKind` - `None`, `Detected` or `Recovered`; only endpoints get `UIHang`
+  - `_hangId` - Numeric hang ID at sampling time, or zero to omit the label
 - Configurable values array size (default: 16 slots)
 
 ### Sample Aggregation and Export
@@ -131,6 +156,7 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 **`ProfileExporter.cpp/.h`** - Profile export manager
 - Receives samples from `SamplesCollector`
 - Adapts Windows metadata/labels to the pure C aggregation package; delivers owned Zstd bytes
+- Refreshes sample label keys after each export: `process_id`, `thread id`, `thread_name`, `rum.view_id`, `trace endpoint`, `UIHang` and `hang id`.
 - Generates unique runtime IDs for profile identification
 
 **`PprofAggregator.cpp/.h`** - pure C aggregation adapter
@@ -176,6 +202,7 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 
 - **Main Application Threads**: Monitored and sampled
 - **DD_StackSampler**: Performs periodic stack sampling (every 10ms)
+- **DD_UI_Hang**: Posts probes and records UI hang endpoints for the monitored window
 - **DD_worker**: Collects samples from providers (every 60ms) 
 - **DD_exporter**: Exports profiles to backend (every 60s)
 

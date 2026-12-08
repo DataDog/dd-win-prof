@@ -85,7 +85,9 @@ function Invoke-Validator(
     [string]$pprofDir,
     [string]$kind,
     [int]$expectedCycles,
-    [string[]]$expectedViews
+    [string[]]$expectedViews,
+    [int]$durationMs,
+    [bool]$requireMiddle
 ) {
     $scriptPath = Join-Path $scriptDir "validate_ui_hangs.py"
     $validatorArgs = @(
@@ -94,10 +96,11 @@ function Invoke-Validator(
         "--report-json", (Join-Path (Split-Path -Parent $pprofDir) "validation.json"),
         "--kind", $kind,
         "--cycles", "$expectedCycles",
-        "--duration-ms", "$HangDurationMs",
+        "--duration-ms", "$durationMs",
         "--sampling-ms", "$SamplingMs",
         "--walltime-threads-threshold", "$WalltimeThreadsThreshold"
     )
+    if ($requireMiddle) { $validatorArgs += "--require-middle" }
     foreach ($view in $expectedViews) {
         $validatorArgs += @("--expected-view", $view)
     }
@@ -176,6 +179,7 @@ $cases = @(
     [pscustomobject]@{ Name = "sleep";     Kind = "sleep"; Cycles = $Cycles; Sessions = 1; Lifecycle = $false; Views = @() },
     [pscustomobject]@{ Name = "wait";      Kind = "wait";  Cycles = $Cycles; Sessions = 1; Lifecycle = $false; Views = @() },
     [pscustomobject]@{ Name = "cpu";       Kind = "cpu";   Cycles = $Cycles; Sessions = 1; Lifecycle = $false; Views = @() },
+    [pscustomobject]@{ Name = "multi-profile"; Kind = "sleep"; Cycles = 1; Sessions = 1; Lifecycle = $false; Views = @(); DurationMs = 3500; UploadPeriod = 1 },
     [pscustomobject]@{
         Name = "lifecycle"
         Kind = "sleep"
@@ -193,6 +197,7 @@ foreach ($case in $cases) {
     $sessions = $case.Sessions
     $expectedCycles = $caseCycles * $sessions
     $expectedViews = $case.Views
+    $durationMs = if ($case.DurationMs) { $case.DurationMs } else { $HangDurationMs }
 
     Write-Host "=== UIApp hang: $caseName ===" -ForegroundColor Cyan
 
@@ -209,7 +214,7 @@ foreach ($case in $cases) {
 
     $appArgs = @(
         "--auto-hang", $kind,
-        "--hang-duration-ms", "$HangDurationMs",
+        "--hang-duration-ms", "$durationMs",
         "--hang-cycles", "$caseCycles",
         "--pprofdir", $pprofDir,
         "--symbolize"
@@ -229,6 +234,9 @@ foreach ($case in $cases) {
     $psi.EnvironmentVariables["DD_INTERNAL_PROFILING_SAMPLING_RATE"] = "$SamplingMs"
     $psi.EnvironmentVariables["DD_INTERNAL_PROFILING_WALLTIME_THREADS_THRESHOLD"] = "$WalltimeThreadsThreshold"
     $psi.EnvironmentVariables["DD_TRACE_LOG_DIRECTORY"] = $logDir
+    if ($case.UploadPeriod) {
+        $psi.EnvironmentVariables["DD_PROFILING_UPLOAD_PERIOD"] = "$($case.UploadPeriod)"
+    }
     $psi.EnvironmentVariables["DD_PROFILING_CPU_ENABLED"] = if ($kind -eq "cpu") { "1" } else { "0" }
     foreach ($name in @(
         "DD_API_KEY",
@@ -242,7 +250,7 @@ foreach ($case in $cases) {
     # Generous per-process budget: each session runs its requested hangs plus
     # warmup/recovery time, followed by profiler shutdown/export.
     $processTimeoutMs =
-        ($sessions * (($caseCycles * ($HangDurationMs + 1000)) + 1000)) + 30000
+        ($sessions * (($caseCycles * ($durationMs + 1000)) + 1000)) + 30000
     $proc = [System.Diagnostics.Process]::Start($psi)
     $exited = $proc.WaitForExit($processTimeoutMs)
     if (-not $exited) {
@@ -287,7 +295,7 @@ foreach ($case in $cases) {
     Assert ($pprofFiles.Count -ge $sessions) "[$caseName] Each session wrote a .pprof file ($($pprofFiles.Count) found)"
 
     if ($pprofFiles.Count -gt 0) {
-        $validatorExit = Invoke-Validator $pprofDir $kind $expectedCycles $expectedViews
+        $validatorExit = Invoke-Validator $pprofDir $kind $expectedCycles $expectedViews $durationMs ([bool]$case.UploadPeriod)
         Assert ($validatorExit -eq 0) "[$caseName] validate_ui_hangs.py passed (exit $validatorExit)"
     }
 }

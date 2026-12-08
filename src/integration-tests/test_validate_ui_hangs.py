@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from validate_ui_hangs import EXPECTED_TYPES, Sample, ValidationError, _build_samples, validate
+from validate_restart_soak import validate_session
 
 
 class ValidateUiHangsTest(unittest.TestCase):
@@ -17,7 +18,7 @@ class ValidateUiHangsTest(unittest.TestCase):
         for name, unit in EXPECTED_TYPES:
             strings.extend((name, unit))
             types.append(SimpleNamespace(type=len(strings) - 2, unit=len(strings) - 1))
-        return SimpleNamespace(string_table=strings, sample_type=types, function=[], location=[],
+        return SimpleNamespace(string_table=strings, sample_type=types, mapping=[], function=[], location=[],
                                sample=[SimpleNamespace(value=[0] * 5, label=[], location_id=[])])
 
     def test_production_schema_accepts_five_columns(self):
@@ -62,6 +63,76 @@ class ValidateUiHangsTest(unittest.TestCase):
 
     def test_unknown_phase_rejected(self):
         self.reject([0, 0, 0, 0, 32], {"UIHang": "detected"}, "unexpected UIHang marker")
+
+    def episode(self, tid=1, hang_id=7):
+        def sample(ts, values, phase=None, labeled=True, source="2"):
+            labels = {"thread_name": "UIApp_Main", "thread id": tid, "process_id": "42",
+                      "end_timestamp_ns": ts * 1_000_000}
+            if labeled:
+                labels["hang id"] = hang_id
+            if phase:
+                labels["UIHang"] = phase
+            return Sample(dict(zip((k for k, _ in EXPECTED_TYPES), values)), labels,
+                          "Sleep", ((1, 0x1234),), source)
+        return [
+            sample(20, [0, 0, 10, 10, 0], labeled=False, source="1"),
+            sample(100, [0, 0, 0, 0, 32_000_000], "true", source="1"),
+            sample(300, [0, 0, 400_000_000, 0, 0]),
+            sample(500, [0, 0, 0, 0, 400_000_000], "false", source="3"),
+        ]
+
+    def run_episodes(self, samples, cycles=1, middle=False):
+        with patch("validate_ui_hangs._load_all_samples", return_value=(samples, ["1", "2", "3"])):
+            validate("unused", "sleep", cycles, 432, 5, 64, [], require_middle=middle)
+
+    def test_overlapping_pairs_across_profiles(self):
+        self.run_episodes(self.episode() + self.episode(2, 8), 2, middle=True)
+
+    def test_same_thread_cannot_start_a_second_hang_before_recovery(self):
+        with self.assertRaisesRegex(ValidationError, "overlapping hangs on thread 1"):
+            self.run_episodes(self.episode() + self.episode(1, 8), 2)
+
+    def test_hang_id_must_be_positive_numeric(self):
+        for value in (0, -1, "7"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValidationError, "positive numeric"):
+                self.run_episodes(self.episode(hang_id=value))
+
+    def test_hang_id_cannot_be_shared_by_threads(self):
+        with self.assertRaisesRegex(ValidationError, "multiple threads"):
+            self.run_episodes(self.episode() + self.episode(2), 2)
+
+    def test_identical_folded_names_do_not_hide_different_addresses(self):
+        samples = self.episode()
+        samples[-1].frames = ((1, 0x4567),)
+        with self.assertRaisesRegex(ValidationError, "stack differs"):
+            self.run_episodes(samples)
+
+    def test_labeled_sample_outside_own_interval(self):
+        samples = self.episode()
+        samples[2].labels["end_timestamp_ns"] = 700_000_000
+        with self.assertRaisesRegex(ValidationError, "outside its hang interval"):
+            self.run_episodes(samples)
+
+    def test_unlabeled_sample_cannot_contribute_coverage(self):
+        samples = self.episode()
+        del samples[2].labels["hang id"]
+        with self.assertRaisesRegex(ValidationError, "lacks its hang id"):
+            self.run_episodes(samples)
+
+    def test_middle_requires_a_distinct_profile(self):
+        samples = self.episode()
+        samples[2].source = samples[1].source
+        with self.assertRaisesRegex(ValidationError, "no intermediate profile"):
+            self.run_episodes(samples, middle=True)
+
+    def test_soak_accepts_open_hang_but_rejects_id_reuse_on_restart(self):
+        samples = self.episode()[:-1]
+        previous = set()
+        row = {"session": 1, "block_ns": 10_000_000}
+        with patch("validate_restart_soak._load_all_samples", return_value=(samples, ["fixture"])):
+            self.assertFalse(validate_session("unused", row, previous))
+            with self.assertRaisesRegex(ValidationError, "advance across restart"):
+                validate_session("unused", row, previous)
 
 
 if __name__ == "__main__":

@@ -5,11 +5,13 @@
 #include <array>
 #include <cassert>
 #include <cstdio>
-#include <fstream>
+#include <ctime>
+#include <format>
 #include <sstream>
 
 #include "Log.h"
 #include "OsSpecificApi.h"
+#include "ScopedHandle.h"
 #include "Uuid.h"
 #include "version.h"
 
@@ -20,6 +22,27 @@ constexpr unsigned StringClearInterval = 10;
 int64_t ToUnixTimeMs(std::chrono::system_clock::time_point t) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch())
       .count();
+}
+
+ScopedHandle CreateNewDebugFile(const std::string& path) {
+  return ScopedHandle(
+      ::CreateFileA(
+          path.c_str(),
+          GENERIC_WRITE,
+          FILE_SHARE_READ,
+          nullptr,
+          CREATE_NEW,
+          FILE_ATTRIBUTE_NORMAL,
+          nullptr
+      )
+  );
+}
+
+bool WriteAllBytes(HANDLE file, const void* data, size_t size) {
+  DWORD written = 0;
+  return size <= MAXDWORD &&
+         ::WriteFile(file, data, static_cast<DWORD>(size), &written, nullptr) &&
+         written == size;
 }
 
 ddc_profile_status String(ddc_profile* p, std::string_view s, ddc_profile_id& id) {
@@ -358,7 +381,8 @@ bool ProfileExporter::InternSampleLabels() {
   if (String(p, "thread id", next.threadKey) != DDC_PROFILE_OK ||
       String(p, "thread_name", next.nameKey) != DDC_PROFILE_OK ||
       String(p, "rum.view_id", next.viewKey) != DDC_PROFILE_OK ||
-      String(p, "trace endpoint", next.endpointKey) != DDC_PROFILE_OK)
+      String(p, "trace endpoint", next.endpointKey) != DDC_PROFILE_OK ||
+      String(p, "hang id", next.hangIdKey) != DDC_PROFILE_OK)
     return false;
   _sampleLabels = next;
   _labelsReady = true;
@@ -405,10 +429,11 @@ std::optional<ddc_profile_id> ProfileExporter::InternLocation(uint64_t address) 
 std::optional<ddc_profile_id> ProfileExporter::CreateLabelSet(
     const std::shared_ptr<ThreadInfo>& thread,
     const RumViewContext& view,
-    UiHangSampleKind uiHangKind
+    UiHangSampleKind uiHangKind,
+    uint64_t hangId
 ) {
   auto* p = _aggregator->GetProfile();
-  std::array<ddc_profile_label, 6> labels{};
+  std::array<ddc_profile_label, 7> labels{};
   size_t count = 0;
   auto addOptionalStr = [&](ddc_profile_id key, const std::string& value) {
     const ddc_profile_id id = OptionalString(p, value);
@@ -422,6 +447,11 @@ std::optional<ddc_profile_id> ProfileExporter::CreateLabelSet(
     labels[count++] = _sampleLabels.uiHangTrueLabel;
   else if (uiHangKind == UiHangSampleKind::Recovered)
     labels[count++] = _sampleLabels.uiHangFalseLabel;
+  if (hangId != 0) {
+    labels[count].key = _sampleLabels.hangIdKey;
+    labels[count].is_numeric = 1;
+    labels[count++].num = static_cast<int64_t>(hangId);
+  }
   if (thread) {
     labels[count].key = _sampleLabels.threadKey;
     labels[count].is_numeric = 1;
@@ -451,7 +481,8 @@ bool ProfileExporter::Add(std::shared_ptr<Sample> const& sample) {
   auto labels = CreateLabelSet(
       sample->GetThreadInfo(),
       sample->GetRumViewContext(),
-      sample->GetUiHangSampleKind()
+      sample->GetUiHangSampleKind(),
+      sample->GetHangId()
   );
   if (!labels ||
       !_aggregator->AddSample(
@@ -699,26 +730,48 @@ bool ProfileExporter::WriteDebugFiles(
     const std::vector<uint8_t>& bytes, const std::string& rum, int64_t endMs
 ) {
   if (!_debugPprofFileWritingEnabled || _debugPprofPrefix.empty()) return true;
-  bool success = true;
-  const auto stem = _debugPprofPrefix + std::to_string(endMs) + "_" +
-                    std::to_string(_currentExportId);
-  std::ofstream profile(stem + ".zstd.pprof", std::ios::binary);
-  profile.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-  profile.close();
-  if (!profile) {
-    Log::Warn("Failed to write debug profile");
-    success = false;
+
+  const std::time_t seconds = endMs / 1000;
+  std::tm utc{};
+  char stamp[32];
+  if (gmtime_s(&utc, &seconds) != 0 ||
+      !std::strftime(stamp, sizeof(stamp), "%Y%m%dT%H%M%SZ", &utc)) {
+    Log::Error("Invalid timestamp for debug profile");
+    return false;
   }
-  if (!rum.empty()) {
-    std::ofstream metadata(stem + ".rum-views.json", std::ios::binary);
-    metadata << rum;
-    metadata.close();
-    if (!metadata) {
-      Log::Warn("Failed to write RUM records file");
-      success = false;
+  const auto timestampPrefix =
+      std::format("{}{}_{:03}", _debugPprofPrefix, stamp, endMs % 1000);
+  for (uint32_t collision = 0;; ++collision) {
+    const auto exportPathPrefix = std::format("{}_{:010}", timestampPrefix, collision);
+    // A user may have moved just the pprof and left its companion behind.
+    const auto rumPath = exportPathPrefix + ".rum-views.json";
+    if (::GetFileAttributesA(rumPath.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+
+    // Reserve the shared prefix across processes and sessions.
+    const auto profilePath = exportPathPrefix + ".zstd.pprof";
+    auto profile = CreateNewDebugFile(profilePath);
+    if (!profile.IsValid()) {
+      auto error = ::GetLastError();
+      if (error == ERROR_FILE_EXISTS) continue;
+      Log::Error("Cannot create debug pprof file ", profilePath, ": ", error);
+      return false;
     }
+    if (!WriteAllBytes(profile, bytes.data(), bytes.size())) {
+      Log::Error("Failed to write debug pprof file ", profilePath);
+      return false;
+    }
+    Log::Info(
+        "Successfully wrote ", bytes.size(), " bytes to pprof file ", profilePath
+    );
+    if (!rum.empty()) {
+      auto metadata = CreateNewDebugFile(rumPath);
+      if (!metadata.IsValid() || !WriteAllBytes(metadata, rum.data(), rum.size())) {
+        Log::Error("Failed to write RUM records file ", rumPath);
+        return false;
+      }
+    }
+    return true;
   }
-  return success;
 }
 
 void ProfileExporter::EscapeJsonString(std::ostream& out, const std::string& s) {

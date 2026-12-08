@@ -114,6 +114,8 @@ class ProfileExporter : public IProfileExporter {
   const std::string& GetDebugPprofPrefix() const { return _debugPprofPrefix; }
 
  private:
+  friend class ProfileExporterExportTests;
+
   enum class State { Created, Ready, Finalized, Released };
 
   struct FinalProgress {
@@ -141,7 +143,8 @@ class ProfileExporter : public IProfileExporter {
   std::optional<ddc_profile_id> CreateLabelSet(
       const std::shared_ptr<ThreadInfo>& thread,
       const RumViewContext& view,
-      UiHangSampleKind uiHangKind
+      UiHangSampleKind uiHangKind,
+      uint64_t hangId
   );
   bool ReportError(ProfilingErrorCode code, bool lastCall);
   bool DeliverProfilingData(const ProfilingData& data);
@@ -177,6 +180,7 @@ class ProfileExporter : public IProfileExporter {
     ddc_profile_id nameKey = 0;
     ddc_profile_id viewKey = 0;
     ddc_profile_id endpointKey = 0;
+    ddc_profile_id hangIdKey = 0;
   };
 
   SampleLabels _sampleLabels{};

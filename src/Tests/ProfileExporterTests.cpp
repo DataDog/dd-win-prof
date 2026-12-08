@@ -6,8 +6,12 @@
 #include <gtest/gtest.h>
 #include <winsock2.h>
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <format>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -66,7 +70,50 @@ class ProfileExporterExportTests : public ::testing::Test {
   std::unique_ptr<Configuration> config;
   std::vector<SampleValueType> sampleTypes;
   std::unique_ptr<ProfileExporter> exporter;
+
+  // Use one known millisecond for independent sessions, without racing the clock.
+  void ExportAt(ProfileExporter& exp, int64_t ms, bool final) {
+    ASSERT_EQ(
+        exp.ExportCurrentProfile(final, ms - 1, ms), FinalExportStatus::NotExported
+    );
+    if (!final)
+      ASSERT_TRUE(exp.FinishExport(
+          std::chrono::system_clock::time_point(std::chrono::milliseconds(ms)), false
+      ));
+  }
+
+  void CheckInvalidLabelKeys() {
+    ASSERT_TRUE(exporter->Export());
+    auto labels = exporter->_sampleLabels;
+    // libdd-c retains strings across ordinary resets, so inject an invalid key
+    // instead of relying on an old key going stale.
+    constexpr auto invalidKey = (std::numeric_limits<ddc_profile_id>::max)();
+    uint64_t frame = 0x1234;
+    auto sample = std::make_shared<Sample>(
+        100ms, std::make_shared<ThreadInfo>(123, nullptr), &frame, 1
+    );
+    sample->SetHangId(123);
+    exporter->_sampleLabels.hangIdKey = invalidKey;
+    EXPECT_FALSE(exporter->Add(sample));
+    sample->SetUiHangSampleKind(UiHangSampleKind::Detected);
+    EXPECT_FALSE(exporter->Add(sample));
+    exporter->_sampleLabels = labels;
+    // Fail interning of the other half of the (thread id, hang id) pair too.
+    exporter->_sampleLabels.threadKey = invalidKey;
+    EXPECT_FALSE(exporter->Add(sample));
+    exporter->_sampleLabels = labels;
+    exporter->_sampleLabels.uiHangTrueLabel.key = invalidKey;
+    EXPECT_FALSE(exporter->Add(sample));
+    EXPECT_EQ(exporter->_samplesSinceExport, 0u);
+    exporter->_sampleLabels = labels;
+    EXPECT_TRUE(exporter->Add(sample));
+  }
 };
+
+TEST_F(ProfileExporterExportTests, RejectsSamplesWhenRequiredLabelsCannotBeInterned) {
+  ASSERT_TRUE(exporter->Initialize());
+  CheckInvalidLabelKeys();
+}
 
 TEST_F(ProfileExporterExportTests, InitializationWithExportEnabled) {
   // Test that exporter initializes correctly with export enabled
@@ -811,22 +858,21 @@ TEST_F(ProfileExporterExportTests, HttpCustomDefinitionsSurviveReset) {
   ASSERT_TRUE(server.Error().empty()) << server.Error();
   const auto requests = server.Requests();
   ASSERT_EQ(requests.size(), 2u);
+  std::vector<std::filesystem::path> diskProfiles;
+  for (const auto& entry : std::filesystem::directory_iterator(debugOutputDirectory)) {
+    if (entry.path().filename().string().ends_with(".zstd.pprof"))
+      diskProfiles.push_back(entry.path());
+  }
+  // Debug filenames sort by export time, then by the same-millisecond collision index.
+  std::sort(diskProfiles.begin(), diskProfiles.end());
+  ASSERT_EQ(diskProfiles.size(), requests.size());
   for (size_t i = 0; i < requests.size(); ++i) {
     EXPECT_EQ(Tag(requests[i].body, "profile_seq"), std::to_string(i));
     EXPECT_NE(requests[i].body.find("service:exporter-test"), std::string::npos);
 
     // Verify libdatadog sends the exact libdd-c Zstd bytes without re-encoding.
-    const std::string suffix = "_" + std::to_string(i) + ".zstd.pprof";
-    std::filesystem::path debugFile;
-    for (const auto& entry :
-         std::filesystem::directory_iterator(debugOutputDirectory)) {
-      if (entry.path().filename().string().ends_with(suffix)) {
-        debugFile = entry.path();
-        break;
-      }
-    }
-    ASSERT_FALSE(debugFile.empty()) << "Missing debug profile for export " << i;
-    std::ifstream in(debugFile, std::ios::binary);
+    std::ifstream in(diskProfiles[i], std::ios::binary);
+    ASSERT_TRUE(in) << diskProfiles[i];
     const std::string diskBytes(
         (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()
     );
@@ -1005,6 +1051,55 @@ TEST_F(ProfileExporterExportTests, FailedExporterCreationCanBeRetried) {
   EXPECT_EQ(Tag(requests[1].body, "profile_seq"), "1");
 }
 #endif
+
+TEST_F(
+    ProfileExporterExportTests,
+    SameMillisecondDebugExportsKeepDistinctProfilesAndCompanions
+) {
+  debugOutputDirectory = fs::temp_directory_path() /
+                         std::format(
+                             "dd-win-prof-collision-{}-{}",
+                             ::GetCurrentProcessId(),
+                             std::chrono::steady_clock::now().time_since_epoch().count()
+                         );
+  ASSERT_TRUE(fs::create_directory(debugOutputDirectory));
+  config->SetProfilesOutputDirectory(debugOutputDirectory);
+  const auto base = (debugOutputDirectory / "profile_20231114T221320Z").string();
+  std::ofstream(base + ".zstd.pprof") << "historical";
+  std::ofstream(base + "_123_0000000000.rum-views.json") << "orphan";
+  BufferedRumRecords records;
+  for (int session = 0; session < 2; ++session) {
+    ProfileExporter exp(config.get(), sampleTypes, &records);
+    ASSERT_TRUE(exp.Initialize());
+    for (int flush = 0; flush < 2; ++flush) {
+      auto index = session * 2 + flush + 1;
+      auto sample = CreateTestSample();
+      sample->SetHangId(index);
+      ASSERT_TRUE(exp.Add(sample));
+      records.views = {{0, 1, std::format("view-{}", index), "view", {}}};
+      ExportAt(exp, 1700000000123, flush == 1);
+    }
+  }
+  auto read = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  EXPECT_EQ(read(base + ".zstd.pprof"), "historical");
+  EXPECT_EQ(read(base + "_123_0000000000.rum-views.json"), "orphan");
+  for (int index = 1; index <= 4; ++index) {
+    const auto exportPathPrefix = std::format("{}_123_{:010}", base, index);
+    auto bytes = read(exportPathPrefix + ".zstd.pprof");
+    ASSERT_FALSE(bytes.empty());
+    EXPECT_NE(
+        read(exportPathPrefix + ".rum-views.json").find(std::format("view-{}", index)),
+        std::string::npos
+    );
+    WriteTestProfile(
+        std::format("disk-{}.pprof", index),
+        {reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}
+    );
+  }
+}
 
 TEST_F(ProfileExporterExportTests, FinalCallbackFailureIsReportedOnceAndSealsExporter) {
   FinalCallbackState state;

@@ -4,6 +4,8 @@
 
 #include "UiHangDetector.h"
 
+#include <algorithm>
+
 #include "Log.h"
 #include "OpSysTools.h"
 #include "ProfilingConstants.h"
@@ -316,7 +318,7 @@ void UiHangDetector::Deactivate() noexcept {
     } catch (...) {
       WarnNoexcept("Failed to reset the wait timestamp of the UI thread.");
     }
-    _pThreadInfo->SetHangDetected(false);
+    ClearHang();
   }
 
   if (_stopEvent != nullptr) {
@@ -345,46 +347,68 @@ void UiHangDetector::Stop() noexcept {
   _pRumViewContextProvider = nullptr;
 }
 
+void UiHangDetector::ClearHang() {
+  _pThreadInfo->SetCurrentHangId(0);
+  _currentHangId = 0;
+  _hangFrameCount = 0;
+  _hangView = {};
+}
+
+bool IUiHangDetectorRuntime::CaptureThreadStack(
+    const std::shared_ptr<ThreadInfo>& thread,
+    uint64_t* frames,
+    uint16_t& framesCount,
+    bool& isTruncated
+) {
+  StackFrameCollector::CheckLoaderFlags();
+  StackFrameCollector collector;
+  CONTEXT seedContext;
+  const auto handle = thread->GetOsThreadHandle();
+  if (!collector.TrySuspendThread(thread, seedContext)) {
+    return false;
+  }
+  bool captured =
+      collector.CaptureStack(handle, seedContext, frames, framesCount, isTruncated);
+  ::ResumeThread(handle);
+  return captured;
+}
+
+bool UiHangDetector::CaptureHangContext() {
+  bool isTruncated = false;
+  uint16_t framesCount = MaxFrameCount;
+  if (!_runtime.CaptureThreadStack(
+          _pThreadInfo, _hangStartCallstack.data(), framesCount, isTruncated
+      ) ||
+      framesCount == 0) {
+    return false;
+  }
+
+  // set a null address for the last frame in case of truncated stack
+  if (isTruncated) {
+    _hangStartCallstack[framesCount - 1] = 0;
+  }
+
+  _hangFrameCount = framesCount;
+  if (!_pRumViewContextProvider->GetCurrentViewContext(_hangView)) {
+    _hangView = {};
+  }
+  return true;
+}
+
 void UiHangDetector::AddHangSample(
     bool startHang,
     std::chrono::nanoseconds timestamp,
     std::chrono::nanoseconds duration
 ) {
-  // get the callstack of the hang thread
-  StackFrameCollector::CheckLoaderFlags();
-  CONTEXT seedContext;
-  if (!_stackFrameCollector.TrySuspendThread(_pThreadInfo, seedContext)) {
+  // Normally both endpoints use the start context. If capture failed at detection,
+  // recovery gets one fresh attempt, still using the same hang ID.
+  if (_hangFrameCount == 0 && !CaptureHangContext()) {
+    Log::Debug("UI hang ", startHang ? "start" : "end", " stack capture failed");
     return;
   }
-
-  bool isTruncated = false;
-  uint64_t frames[MaxFrameCount];
-  uint16_t framesCount = MaxFrameCount;
-  bool isStackCaptured = _stackFrameCollector.CaptureStack(
-      _pThreadInfo->GetOsThreadHandle(), seedContext, frames, framesCount, isTruncated
-  );
-  // resume the thread before doing any allocation that could cause a deadlock
-  ::ResumeThread(_pThreadInfo->GetOsThreadHandle());
-
-  if (!isStackCaptured) {
-    return;
-  }
-
-  // set a null address for the last frame in case of truncated stack
-  if (isTruncated) {
-    frames[framesCount - 1] = 0;
-  }
-
-  // Snapshot the current RUM view context (shared-lock, fast copy)
-  RumViewContext rumView;
-  bool hasRumView = _pRumViewContextProvider->GetCurrentViewContext(rumView);
-
-  // create the sample
-  Sample sample = Sample(timestamp, _pThreadInfo, frames, framesCount);
-  if (hasRumView) {
-    sample.SetRumViewContext(std::move(rumView));
-  }
-  _pHangProvider->Add(std::move(sample), duration, startHang);
+  Sample sample(timestamp, _pThreadInfo, _hangStartCallstack.data(), _hangFrameCount);
+  sample.SetRumViewContext(RumViewContext(_hangView));
+  _pHangProvider->Add(std::move(sample), duration, startHang, _currentHangId);
 
   Log::Debug(
       "UI hang ",
@@ -405,7 +429,12 @@ void UiHangDetector::ProcessMessage(const MSG& message) {
       (message.wParam == static_cast<WPARAM>(_sessionId))) {
     auto now = _runtime.GetHighPrecisionTimestamp();
     _processedProbeTimestamp.store(now);
-
+    // The endpoint is timestamped here. Stop labeling and restart wait accounting
+    // at acknowledgement, not one watchdog tick later when the sample is emitted.
+    if (_pThreadInfo->IsHangDetected()) {
+      _pThreadInfo->SetLastWaitSampleTimestamp(now);
+      _pThreadInfo->SetCurrentHangId(0);
+    }
     _isProcessed.store(true);
   }
 }
@@ -480,13 +509,19 @@ void UiHangDetector::WatchdogLoop() {
         auto now = _runtime.GetHighPrecisionTimestamp();
         auto probingDuration = now - _postProbeTimestamp;
         if (probingDuration >= dd_win_prof::kHangThresholdMs) {
-          _state = WatchdogState::Hang;
-          _hangDetectionTimestamp = now;
-
-          // from now on, we are in a hang state, so we don't want to generate Wait
-          // samples for the hang duration, but we want to generate a sample for the
-          // hang start
-          _pThreadInfo->SetHangDetected(true);
+          {
+            // Commit the entire transition against the hook's acknowledgement.
+            // Never post a message or suspend the UI thread while holding this lock.
+            std::lock_guard<std::mutex> lock(_instanceMutex);
+            if (_isProcessed.load()) {
+              continue;  // already responsive: no hang, post again next tick
+            }
+            now = (std::max)(now, _runtime.GetHighPrecisionTimestamp());
+            _state = WatchdogState::Hang;
+            _hangDetectionTimestamp = now;
+            _currentHangId = ++_lastHangId;
+            _pThreadInfo->SetCurrentHangId(_currentHangId);
+          }
 
           // we assume that the hang started AFTER the last non-hang check
           // --> it is overcounting at most of 1/2 tick
@@ -503,19 +538,17 @@ void UiHangDetector::WatchdogLoop() {
       if (isProcessed) {
         // so, emit a sample for its ending
         std::chrono::nanoseconds timestamp = _processedProbeTimestamp.load();
-        std::chrono::nanoseconds hangDuration = timestamp - _hangDetectionTimestamp;
-        if (hangDuration < 0ns) {
-          // handle race condition where the probe message was processed JUST before the
-          // hang detection timestamp was set
-          hangDuration = 1ms;
+        if (timestamp <= _hangDetectionTimestamp) {
+          // system_clock has 100 ns resolution and is not monotonic: keep the
+          // recovery endpoint strictly after detection with a positive duration.
+          timestamp = _hangDetectionTimestamp + 1ns;
         }
+        std::chrono::nanoseconds hangDuration = timestamp - _hangDetectionTimestamp;
         AddHangSample(false, timestamp, hangDuration);
 
-        // reset the last timestamp to avoid overcounting the next wait sample duration
-        _pThreadInfo->SetLastWaitSampleTimestamp(timestamp);
-
-        // Wait samples are allowed again after a hang
-        _pThreadInfo->SetHangDetected(false);
+        // The hook already cleared the sampled marker at timestamp. Retire the
+        // detector's copy only after emitting the matching recovery endpoint.
+        ClearHang();
 
         // post a new probe message to continue monitoring the UI thread responsiveness
         PostProbeMessage();

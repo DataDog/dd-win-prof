@@ -3,9 +3,10 @@
 import os
 import unittest
 
-from pprof_utils import extract_labels
+from pprof_utils import extract_labels, location_frames
 from test_profile_serialization import exported_profiles, type_pairs
 
+ID_BASE = 2**53
 
 @unittest.skipUnless(os.name == "nt", "Native serialization runs on Windows")
 class UiHangSerializationTests(unittest.TestCase):
@@ -14,7 +15,10 @@ class UiHangSerializationTests(unittest.TestCase):
         cls.profiles = exported_profiles(
             "UiHangProfileTest.CallbackKeepsWaitAndHangCustomSlotsAcrossTwoFlushes:"
             "UiHangProfileTest.HttpKeepsWaitAndHangCustomSlotsAcrossTwoFlushes:"
-            "UiHangProfileTest.PartialEndpointsAcrossFlushesDoNotInventDurations"
+            "UiHangProfileTest.PartialEndpointsAcrossFlushesDoNotInventDurations:"
+            "UiHangProfileTest.FourFlushesHaveOnlyOrdinarySamplesInTheMiddle:"
+            "UiHangProfileTest.OverlappingThreadsKeepIndependentLabels:"
+            "ProfileExporterExportTests.SameMillisecondDebugExportsKeepDistinctProfilesAndCompanions"
         )
 
     def samples(self, name):
@@ -52,10 +56,14 @@ class UiHangSerializationTests(unittest.TestCase):
         timestamp = 1_700_000_000_000_000_000 + cycle
         view = "ordinary-view"
         if phase is not None:
+            self.assertIs(type(labels["hang id"]), int)
+            self.assertEqual(labels["hang id"], ID_BASE + cycle)
             timestamp += 100_000_000
             if phase == "false":
                 timestamp += 1_410_000_000 * cycle
-            view = "detected-view" if phase == "true" else "recovered-view"
+            view = "detected-view"
+        else:
+            self.assertNotIn("hang id", labels)
         self.assertEqual(labels["end_timestamp_ns"], timestamp)
         self.assertEqual(labels["rum.view_id"], view)
         self.assertEqual(labels["trace endpoint"], view)
@@ -97,18 +105,66 @@ class UiHangSerializationTests(unittest.TestCase):
         self.check_cycles("hang")
 
     def test_http_values_survive_two_flushes(self):
+        if "http-1" not in self.profiles:
+            self.skipTest("Standalone HTTP exporter is disabled")
         self.check_cycles("http")
 
-    def test_partial_flushes_do_not_duplicate_samples_or_duration(self):
-        expected = [
-            ([0, 0, 0, 0, 32_000_000], "true"),
-            ([0, 0, 2_000_000, 3_000_000, 0], None),
-            ([0, 0, 0, 0, 1_410_000_000], "false"),
-        ]
-        total = 0
-        for index, (values, phase) in enumerate(expected, 1):
-            samples = self.samples(f"partial-{index}")
-            self.assertEqual(len(samples), 1)
-            self.check_sample(*samples[0], values, 1, phase)
-            total += samples[0][0].value[4]
-        self.assertEqual(total, 1_442_000_000)
+    def test_same_millisecond_disk_exports_decode_independently(self):
+        for i in range(1, 5):
+            profile = self.profiles[f"disk-{i}"]
+            self.assertEqual(len(profile.sample), 1)
+            self.assertEqual(extract_labels(profile)[0]["labels"]["hang id"], i)
+
+    def test_hang_spans_two_and_four_profiles(self):
+        modes = ("callback", "http") if "http-1" in self.profiles else ("callback",)
+        for mode in modes:
+            for count in (2, 4):
+                with self.subTest(mode=mode, count=count):
+                    endpoints = []
+                    total = 0
+                    for i in range(1, count + 1):
+                        name = f"{mode}-span-{count}-{i}"
+                        locations = location_frames(self.profiles[name])
+                        ordinary = []
+                        phases = []
+                        for sample, labels in self.samples(name):
+                            self.assertEqual(labels["hang id"], ID_BASE + 1)
+                            total += sample.value[4]
+                            if "UIHang" not in labels:
+                                self.assertEqual(labels["end_timestamp_ns"], 1_700_000_000_105_000_000 + i)
+                                self.assertEqual(labels["rum.view_id"], "ordinary-view")
+                                self.assertEqual(labels["trace endpoint"], "ordinary-view")
+                                ordinary.append(list(sample.value))
+                                continue
+                            phase = labels["UIHang"]
+                            phases.append(phase)
+                            frames = [locations[loc] for loc in sample.location_id]
+                            self.assertEqual(len(frames), 2)
+                            endpoints.append((labels["thread id"], frames))
+                            duration = 32_000_000 if phase == "true" else 1_410_000_000
+                            self.check_sample(sample, labels, [0, 0, 0, 0, duration], 1, phase)
+                        self.assertEqual(phases, ["true"] if i == 1 else ["false"] if i == count else [])
+                        self.assertCountEqual(ordinary, [[1_000_000*i, 1, 0, 0, 0],
+                                                         [0, 0, 2_000_000*i, 0, 0]])
+                    self.assertEqual(endpoints[0], endpoints[1])
+                    self.assertEqual(total, 1_442_000_000)
+
+    def test_overlapping_threads_and_unaffected_control(self):
+        profile = self.profiles["overlap"]
+        kinds = {101: [], 102: [], 103: []}
+        for sample, entry in zip(profile.sample, extract_labels(profile)):
+            labels = entry["labels"]
+            tid = labels["thread id"]
+            if tid == 103:
+                self.assertNotIn("hang id", labels)
+                self.assertNotIn("UIHang", labels)
+            else:
+                self.assertEqual(labels["hang id"], ID_BASE + tid - 100)
+            if "UIHang" in labels:
+                kinds[tid].append(labels["UIHang"])
+            else:
+                self.assertEqual(sample.value[4], 0)
+                kinds[tid].append("cpu" if sample.value[0] else "wall")
+        for tid, observed in kinds.items():
+            endpoints = [] if tid == 103 else ["true", "false"]
+            self.assertCountEqual(observed, ["cpu", "wall"] + endpoints)

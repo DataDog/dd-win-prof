@@ -6,9 +6,12 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <optional>
+#include <set>
 #include <thread>
 
+#include "../dd-win-prof/CpuTimeProvider.h"
 #include "../dd-win-prof/OsSpecificApi.h"
 #include "../dd-win-prof/StackSamplerLoop.h"
 #include "pch.h"
@@ -126,6 +129,20 @@ class StackSamplerLoopTests : public ::testing::Test {
   static void RunWalltimeIteration(StackSamplerLoop& loop) {
     loop.WalltimeProfilingIteration();
   }
+  static void CollectWaiting(
+      StackSamplerLoop& loop,
+      std::shared_ptr<ThreadInfo> thread,
+      std::chrono::nanoseconds timestamp
+  ) {
+    loop.CollectOneThreadSample(
+        thread,
+        timestamp,
+        10ms,
+        PROFILING_TYPE::WallTime,
+        kUserRequestWaitReason,
+        thread->GetCurrentHangId()
+    );
+  }
 
   // Simulates a Stop() committed while an iteration is about to run.
   static void RequestStop(StackSamplerLoop& loop) {
@@ -166,11 +183,9 @@ class StackSamplerLoopTests : public ::testing::Test {
     return true;
   }
 
-  // With a never elapsing period, the only object wait of the loop thread is the
-  // one for its next iteration.
-  static bool WaitForLoopToWait(HANDLE hLoopThread) {
-    return WaitUntil([hLoopThread] {
-      auto [isWaiting, waitReason, failure] = OsSpecificApi::IsWaiting(hLoopThread);
+  static bool WaitForThreadToBlockOnObject(HANDLE hThread) {
+    return WaitUntil([hThread] {
+      auto [isWaiting, waitReason, failure] = OsSpecificApi::IsWaiting(hThread);
       return !failure && isWaiting && (waitReason == kUserRequestWaitReason);
     });
   }
@@ -217,6 +232,48 @@ TEST_F(StackSamplerLoopTests, NewLoopSamplesAfterPreviousLoopIsDestroyed) {
   EXPECT_FALSE(IsRunning(*loop));
 }
 
+TEST_F(
+    StackSamplerLoopTests, RecoveryBetweenTimestampAndHangSnapshotPreservesWaitBaseline
+) {
+  struct View final : IRumViewContextProvider, IViewVitalsAccumulator {
+    bool GetCurrentViewContext(RumViewContext& view) const override {
+      view = {"view", "view"};
+      return true;
+    }
+    bool AccumulateViewVitals(ViewVitalKind kind, int64_t value) override {
+      EXPECT_EQ(kind, ViewVitalKind::WaitTime);
+      waits.push_back(value);
+      return true;
+    }
+    std::vector<int64_t> waits;
+  } view;
+  StackSamplerLoop loop(
+      &_configuration, &_threadList, nullptr, &_wallTimeProvider, &view, &view
+  );
+  auto thread = _threadList.GetThread(_sampledThreadId);
+  ASSERT_NE(thread, nullptr);
+  // Avoid capturing the worker's Windows startup stack before it reaches its wait.
+  ASSERT_TRUE(WaitForThreadToBlockOnObject(thread->GetOsThreadHandle()))
+      << "sampled worker never reached its wait";
+  thread->SetCurrentHangId(7);
+  thread->SetLastWaitSampleTimestamp(10ns);
+  const auto cpuBaseline = thread->GetLastWaitSampleTimestamp();
+  const auto wallTimestamp = 20ns;
+  // Both samplers started their observation before the hook acknowledged the probe.
+  thread->SetLastWaitSampleTimestamp(30ns);
+  thread->SetCurrentHangId(0);
+  thread->ResetWaitIfUnchanged(cpuBaseline);
+  CollectWaiting(loop, thread, wallTimestamp);
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 30ns);
+  CollectWaiting(loop, thread, 35ns);
+  std::vector<Sample> samples;
+  ASSERT_EQ(_wallTimeProvider.MoveSamples(samples), 2u);
+  auto offset = _wallTimeProvider.GetValueOffsets()[1];
+  EXPECT_EQ(samples[0].GetValues()[offset], 0);
+  EXPECT_EQ(samples[1].GetValues()[offset], 5);
+  EXPECT_EQ(view.waits, (std::vector<int64_t>{0, 5}));
+}
+
 TEST_F(StackSamplerLoopTests, StartAfterStopIsIgnored) {
   auto loop = CreateLoop(kFastPeriod);
   ASSERT_TRUE(loop->Start());
@@ -241,7 +298,7 @@ TEST_F(StackSamplerLoopTests, StopWakesLoopWaitingForNextIteration) {
   loop->Start();
   ScopedHandle hLoopThread = DuplicateLoopThreadHandle(*loop);
   ASSERT_TRUE(hLoopThread.IsValid());
-  EXPECT_TRUE(WaitForLoopToWait(hLoopThread));
+  EXPECT_TRUE(WaitForThreadToBlockOnObject(hLoopThread));
 
   loop->Stop();
   EXPECT_EQ(::WaitForSingleObject(hLoopThread, 0), WAIT_OBJECT_0);
@@ -285,7 +342,7 @@ TEST_F(StackSamplerLoopTests, DestructionStopsWaitingLoop) {
   loop->Start();
   ScopedHandle hLoopThread = DuplicateLoopThreadHandle(*loop);
   ASSERT_TRUE(hLoopThread.IsValid());
-  EXPECT_TRUE(WaitForLoopToWait(hLoopThread));
+  EXPECT_TRUE(WaitForThreadToBlockOnObject(hLoopThread));
 
   loop.reset();
 
@@ -319,6 +376,69 @@ TEST_F(StackSamplerLoopTests, StartWithNothingToSampleSucceedsWithoutThread) {
   EXPECT_TRUE(loop->Start());
   EXPECT_FALSE(IsRunning(*loop));
   loop->Stop();
+}
+
+TEST_F(StackSamplerLoopTests, CpuAndWallSamplesKeepEachThreadsHangId) {
+  CpuTimeProvider cpu(_registry);
+  Sample::SetValuesCount(_registry.GetValueTypes().size());
+  std::atomic<bool> park{false};
+  std::vector<std::jthread> workers;
+  std::map<DWORD, uint64_t> expected;
+  for (uint64_t id : {21u, 22u, 0u}) {
+    workers.emplace_back([&](std::stop_token stop) {
+      while (!stop.stop_requested()) {
+        if (park.load(std::memory_order_relaxed)) {
+          ::WaitForSingleObject(_releaseEvent, 50);
+        }
+      }
+    });
+    auto handle = workers.back().native_handle();
+    auto tid = ::GetThreadId(handle);
+    HANDLE duplicate = nullptr;
+    ASSERT_TRUE(
+        ::DuplicateHandle(
+            ::GetCurrentProcess(),
+            handle,
+            ::GetCurrentProcess(),
+            &duplicate,
+            0,
+            FALSE,
+            DUPLICATE_SAME_ACCESS
+        )
+    );
+    _threadList.AddThread(tid, duplicate);
+    _threadList.GetThread(tid)->SetCurrentHangId(id);
+    expected[tid] = id;
+  }
+  _configuration.ResetToDefaults();
+  StackSamplerLoop loop(&_configuration, &_threadList, &cpu, &_wallTimeProvider);
+  auto check = [&](CollectorBase& provider, bool checkWait) {
+    std::set<DWORD> seen;
+    return WaitUntil([&] {
+      RunIteration(loop);
+      std::vector<Sample> samples;
+      provider.MoveSamples(samples);
+      for (auto& sample : samples) {
+        auto tid = sample.GetThreadInfo()->GetThreadId();
+        if (!expected.contains(tid)) continue;
+        EXPECT_EQ(sample.GetHangId(), expected.at(tid));
+        if (checkWait) {
+          auto wait = sample.GetValues()[_wallTimeProvider.GetValueOffsets()[1]];
+          if (expected.at(tid) != 0) {
+            EXPECT_EQ(wait, 0);
+          } else if (wait == 0) {
+            continue;  // the control thread hasn't parked yet
+          }
+        }
+        seen.insert(tid);
+      }
+      return seen.size() == expected.size();
+    });
+  };
+  EXPECT_TRUE(check(cpu, false));
+  DrainSamples();
+  park = true;
+  EXPECT_TRUE(check(_wallTimeProvider, true));
 }
 
 TEST_F(StackSamplerLoopTests, DestructionWithoutStartIsSafe) {
