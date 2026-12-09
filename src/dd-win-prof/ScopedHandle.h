@@ -40,3 +40,16 @@ class ScopedHandle {
  private:
   HANDLE _handle;
 };
+
+// Balances one successful suspension. The caller still owns the thread handle.
+class ResumeThreadOnExit {
+ public:
+  explicit ResumeThreadOnExit(HANDLE thread) noexcept : _thread(thread) {}
+  ~ResumeThreadOnExit() { ::ResumeThread(_thread); }
+
+  ResumeThreadOnExit(const ResumeThreadOnExit&) = delete;
+  ResumeThreadOnExit& operator=(const ResumeThreadOnExit&) = delete;
+
+ private:
+  HANDLE const _thread;
+};

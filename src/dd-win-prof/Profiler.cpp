@@ -336,7 +336,7 @@ bool Profiler::SetRumSession(const RumSessionContext* pContext) {
 }
 
 void Profiler::CompleteCurrentView() {
-  if (_currentRumView.view_id.empty()) {
+  if (!_currentRumView) {
     return;
   }
 
@@ -348,14 +348,13 @@ void Profiler::CompleteCurrentView() {
   RumViewRecord rec;
   rec.timestamp_ms = _pendingViewStartMs;
   rec.duration_ms = nowMs - _pendingViewStartMs;
-  rec.view_id = std::move(_currentRumView.view_id);
-  rec.view_name = std::move(_currentRumView.view_name);
+  rec.view_id = _currentRumView->view_id;
+  rec.view_name = _currentRumView->view_name;
   for (size_t i = 0; i < MaxViewVitalKind; ++i)
     rec.vitals_ns[i] = _pendingVitalsNs[i].exchange(0, std::memory_order_relaxed);
   _completedViewRecords.push_back(std::move(rec));
 
-  _currentRumView.view_id.clear();
-  _currentRumView.view_name.clear();
+  _currentRumView.reset();
 }
 
 bool Profiler::SetRumView(const RumViewValues* pContext) {
@@ -365,18 +364,19 @@ bool Profiler::SetRumView(const RumViewValues* pContext) {
     return false;
   }
 
-  CompleteCurrentView();
-
-  bool hasViewId = pContext != nullptr && pContext->view_id != nullptr &&
-                   pContext->view_id[0] != '\0';
-
-  if (!hasViewId) {
-    return true;
+  // Build the immutable snapshot on the writer, never on the watchdog.
+  std::shared_ptr<const RumViewContext> nextView;
+  if (pContext != nullptr && pContext->view_id != nullptr && pContext->view_id[0]) {
+    nextView = std::make_shared<const RumViewContext>(
+        pContext->view_id, pContext->view_name != nullptr ? pContext->view_name : ""
+    );
   }
 
-  _currentRumView.view_id = pContext->view_id;
-  _currentRumView.view_name =
-      (pContext->view_name != nullptr) ? pContext->view_name : "";
+  CompleteCurrentView();
+  if (!nextView) {
+    return true;
+  }
+  _currentRumView = std::move(nextView);
 
   _pendingViewStartMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::system_clock::now().time_since_epoch()
@@ -399,7 +399,7 @@ bool Profiler::EnterView(const char* viewName) {
 bool Profiler::LeaveCurrentView() {
   std::unique_lock lock(_rumContextMutex);
 
-  if (_currentRumView.view_id.empty()) {
+  if (!_currentRumView) {
     return false;
   }
 
@@ -409,20 +409,16 @@ bool Profiler::LeaveCurrentView() {
 
 bool Profiler::GetCurrentViewContext(RumViewContext& context) const {
   std::shared_lock lock(_rumContextMutex);
-  if (_currentRumView.view_id.empty()) {
+  if (!_currentRumView) {
     return false;
   }
-  context = _currentRumView;
+  context = *_currentRumView;
   return true;
 }
 
-bool Profiler::TrySnapshotCurrentView(RumViewContext& context) const {
+std::shared_ptr<const RumViewContext> Profiler::TrySnapshotCurrentView() const {
   std::shared_lock lock(_rumContextMutex, std::try_to_lock);
-  if (!lock.owns_lock()) {
-    return false;
-  }
-  context = _currentRumView;
-  return true;
+  return lock.owns_lock() ? _currentRumView : nullptr;
 }
 
 std::string Profiler::GetApplicationId() const {

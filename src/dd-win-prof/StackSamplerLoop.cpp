@@ -8,6 +8,7 @@
 #include "Log.h"
 #include "OpSysTools.h"
 #include "OsSpecificApi.h"
+#include "ScopedHandle.h"
 #include "pch.h"
 
 constexpr const wchar_t* ThreadName = L"DD_StackSampler";
@@ -313,12 +314,10 @@ void StackSamplerLoop::CollectOneThreadSample(
     if (!_stackFrameCollector.TrySuspendThread(pThreadInfo, seedContext)) {
       return;
     }
-    struct ResumeOnExit {
-      HANDLE handle;
-      ~ResumeOnExit() { ::ResumeThread(handle); }
-    } resume{pThreadInfo->GetOsThreadHandle()};
+    const auto handle = pThreadInfo->GetOsThreadHandle();
+    ResumeThreadOnExit resume(handle);
     isStackCaptured = _stackFrameCollector.CaptureStack(
-        resume.handle, seedContext, frames, framesCount, isTruncated
+        handle, seedContext, frames, framesCount, isTruncated
     );
   }
 

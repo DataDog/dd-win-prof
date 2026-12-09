@@ -50,7 +50,7 @@ class Profiler : public IRumViewContextProvider,
 
   // IRumViewContextProvider implementation
   bool GetCurrentViewContext(RumViewContext& context) const override;
-  bool TrySnapshotCurrentView(RumViewContext& context) const override;
+  std::shared_ptr<const RumViewContext> TrySnapshotCurrentView() const override;
 
   // IRumRecordProvider implementation
   std::string GetApplicationId() const override;
@@ -89,7 +89,7 @@ class Profiler : public IRumViewContextProvider,
   // state, never a run-owned object or another lock. Exporters take it through
   // IRumRecordProvider under the collector's export lock.
   mutable std::shared_mutex _rumContextMutex;
-  RumViewContext _currentRumView;
+  std::shared_ptr<const RumViewContext> _currentRumView;
 
   void CompleteCurrentView();     // caller must hold _rumContextMutex exclusive
   void CompleteCurrentSession();  // caller must hold _rumContextMutex exclusive

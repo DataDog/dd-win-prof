@@ -180,6 +180,7 @@ class UiHangDetector : public IUiHangDetector {
   std::array<uint64_t, MaxFrameCount> _hangStartCallstack;
   uint16_t _hangFrameCount{0};
   RumViewContext _hangView;
+  std::shared_ptr<const RumViewContext> _hangViewSnapshot;
 
   // timestamp when the probe message was processed
   std::atomic<std::chrono::nanoseconds> _processedProbeTimestamp;

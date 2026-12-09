@@ -71,7 +71,7 @@ typedef struct HangEvent {
 // Keep the recorder independent of user_data so a wrong pointer fails validation
 // instead of being dereferenced. Only the watchdog writes; read after stop.
 static struct {
-  HangEvent events[2];
+  HangEvent events[3];
   HANDLE ready[2];
   size_t count;
 } hangs;
@@ -79,8 +79,10 @@ static struct {
 static void DD_WIN_PROF_CALL
 OnWindowHang(uint64_t hang_id, uint32_t event, void* user_data) {
   size_t index = hangs.count++;
-  if (index < 2) {
+  if (index < sizeof(hangs.events) / sizeof(hangs.events[0])) {
     hangs.events[index] = (HangEvent){hang_id, event, user_data, GetCurrentThreadId()};
+  }
+  if (index < sizeof(hangs.ready) / sizeof(hangs.ready[0])) {
     SetEvent(hangs.ready[index]);
   }
 }
@@ -113,7 +115,15 @@ static int TriggerHang(HWND window, void* user_data) {
 static int CheckHangEvents(void* user_data) {
   const HangEvent* start = &hangs.events[0];
   const HangEvent* end = &hangs.events[1];
-  return hangs.count == 2 && start->event == WINDOWS_UI_HANG_STARTED &&
+  const HangEvent* next = &hangs.events[2];
+  // The next probe may time out before StopProfiler reaches the watchdog. The
+  // UI does not pump that probe, so only a distinct STARTED can follow the pair.
+  int valid_count =
+      hangs.count == 2 ||
+      (hangs.count == 3 && next->event == WINDOWS_UI_HANG_STARTED && next->id != 0 &&
+       next->id != start->id && next->user_data == user_data &&
+       next->thread_id == start->thread_id);
+  return valid_count && start->event == WINDOWS_UI_HANG_STARTED &&
          end->event == WINDOWS_UI_HANG_ENDED && start->id != 0 &&
          end->id == start->id && start->user_data == user_data &&
          end->user_data == user_data && start->thread_id != GetCurrentThreadId() &&

@@ -138,8 +138,12 @@ a UI hang callback.
 
 The watchdog delivers STARTED at threshold detection and ENDED on acknowledgment,
 in order and with the same numeric ID as matching pprof samples. It attempts raw
-stack capture and releases its own suspension before calling the SDK, without
-waiting on blocking RUM enrichment. The regular stack sampler runs independently
+stack capture and releases its own suspension before calling the SDK. With a
+callback configured, it tries to retain the immutable RUM view at detection
+without waiting for the RUM lock or copying strings. Both samples use that view
+if available; otherwise both omit view labels rather than reading a later view.
+Stack walking and sample publication still run on the watchdog and may delay
+notifications. The regular stack sampler runs independently
 and may suspend the monitored UI thread or other application threads during the
 callback. The callback runs synchronously on the watchdog and must not block,
 acquire locks, allocate, or wait or spin for another thread. Every endpoint

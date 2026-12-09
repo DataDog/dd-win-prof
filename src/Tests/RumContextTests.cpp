@@ -281,6 +281,8 @@ TEST_F(ProfilerRumContextTest, ViewContextCopyIsIndependent) {
   // Get a copy of the view context
   RumViewContext snapshot;
   EXPECT_TRUE(_profiler->GetCurrentViewContext(snapshot));
+  auto sharedSnapshot = _profiler->TrySnapshotCurrentView();
+  ASSERT_NE(sharedSnapshot, nullptr);
 
   // Update to a new view
   viewVals.view_id = "view-2";
@@ -290,6 +292,14 @@ TEST_F(ProfilerRumContextTest, ViewContextCopyIsIndependent) {
   // The snapshot should still hold the old values
   EXPECT_EQ(snapshot.view_id, "view-1");
   EXPECT_EQ(snapshot.view_name, "HomePage");
+  EXPECT_EQ(sharedSnapshot->view_id, snapshot.view_id);
+  EXPECT_EQ(sharedSnapshot->view_name, snapshot.view_name);
+
+  std::vector<RumViewRecord> records;
+  _profiler->ConsumeViewRecords(records);
+  ASSERT_EQ(records.size(), 1u);
+  EXPECT_EQ(records[0].view_id, snapshot.view_id);
+  EXPECT_EQ(records[0].view_name, snapshot.view_name);
 }
 
 // ---------------------------------------------------------------------------

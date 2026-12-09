@@ -9,6 +9,7 @@
 #include "Log.h"
 #include "OpSysTools.h"
 #include "ProfilingConstants.h"
+#include "ScopedHandle.h"
 #include "SdkCallbackScope.h"
 #include "pch.h"
 
@@ -378,6 +379,7 @@ void UiHangDetector::ClearHang() {
   _currentHangId = 0;
   _hangFrameCount = 0;
   _hangView = {};
+  _hangViewSnapshot.reset();
 }
 
 bool IUiHangDetectorRuntime::CaptureThreadStack(
@@ -393,10 +395,7 @@ bool IUiHangDetectorRuntime::CaptureThreadStack(
   if (!collector.TrySuspendThread(thread, seedContext)) {
     return false;
   }
-  struct ResumeOnExit {
-    HANDLE handle;
-    ~ResumeOnExit() { ::ResumeThread(handle); }
-  } resume{handle};
+  ResumeThreadOnExit resume(handle);
   return collector.CaptureStack(handle, seedContext, frames, framesCount, isTruncated);
 }
 
@@ -427,27 +426,25 @@ void UiHangDetector::EmitHangEndpoint(
     std::chrono::nanoseconds timestamp,
     std::chrono::nanoseconds duration
 ) noexcept {
-  // Reuse the start stack and view on recovery. If no stack was captured at
-  // detection, recovery gets one fresh attempt, still with the same hang ID.
-  bool needsView = _hangFrameCount == 0 && CaptureHangStack();
-  if (needsView && _callback != nullptr) {
+  if (startHang && _callback != nullptr) {
+    // Take one allocation-free snapshot at detection, even if capture fails.
+    // Never wait for the RUM lock or substitute a later view on recovery.
     try {
-      RumViewContext view;
-      if (_pRumViewContextProvider->TrySnapshotCurrentView(view)) {
-        _hangView = std::move(view);
-        needsView = false;
-      }
+      _hangViewSnapshot = _pRumViewContextProvider->TrySnapshotCurrentView();
     } catch (...) {
-      // Fall back to the normal sample path after notification.
+      // An unavailable snapshot is equivalent to having no view for this hang.
     }
   }
 
-  // A hung UI thread may hold the RUM lock. Never let the blocking lookup or
-  // sample publication get in the way of notifying the SDK of this endpoint.
+  // Reuse the start stack or retry capture once on recovery. Monitoring without
+  // a callback still uses the normal view lookup when it first captures a stack.
+  const bool capturedStack = _hangFrameCount == 0 && CaptureHangStack();
+
+  // Notify before copying view strings or publishing the sample.
   // Stop waits for this whole endpoint: if we publish a sample, we must have
   // attempted its callback whenever one was registered.
   DispatchCallback(startHang ? WINDOWS_UI_HANG_STARTED : WINDOWS_UI_HANG_ENDED);
-  AddHangSample(startHang, timestamp, duration, needsView);
+  AddHangSample(startHang, timestamp, duration, capturedStack && _callback == nullptr);
 }
 
 void UiHangDetector::AddHangSample(
@@ -467,7 +464,9 @@ void UiHangDetector::AddHangSample(
     }
   }
   Sample sample(timestamp, _pThreadInfo, _hangStartCallstack.data(), _hangFrameCount);
-  sample.SetRumViewContext(RumViewContext(_hangView));
+  sample.SetRumViewContext(
+      RumViewContext(_hangViewSnapshot ? *_hangViewSnapshot : _hangView)
+  );
   _pHangProvider->Add(std::move(sample), duration, startHang, _currentHangId);
 
   Log::Debug(
