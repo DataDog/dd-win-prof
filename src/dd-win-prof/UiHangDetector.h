@@ -47,7 +47,7 @@ class IUiHangDetectorRuntime {
   ) = 0;
 
   virtual std::chrono::nanoseconds GetHighPrecisionTimestamp() = 0;
-  // The target is running again before this returns, including on failure.
+  // Releases its own suspension of the target before returning, even on failure.
   virtual bool CaptureThreadStack(
       const std::shared_ptr<ThreadInfo>& thread,
       uint64_t* frames,

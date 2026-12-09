@@ -43,7 +43,7 @@ build\src\Tests\Debug\Tests.exe
 | `ThreadListTests.cpp` | Thread registration, iteration and session reset, including the atomic current hang ID |
 | `RumContextTests.cpp` | RUM context structs, `Profiler` RUM state management, `Sample` view context, `ProfileExporter` RUM tags/labels |
 | `UiHangDetectorLifetimeTests.cpp` | `UiHangDetector` activation rollback and retry for each stage, active-instance lifetime, teardown order, and hook callback or probe post racing `Stop`/destruction, driven through a fake runtime |
-| `UiHangDetectorSessionTests.cpp` | Stale probes, increasing hang IDs across restarts, watchdog event order and matching sample IDs, stack capture exclusion, RUM lookup ordering, and stop waiting for callback completion without synthetic recovery |
+| `UiHangDetectorSessionTests.cpp` | Stale probes, increasing hang IDs across restarts, callback order after the watchdog's own capture attempt, matching sample IDs, RUM lookup ordering, and stop waiting for callbacks without synthetic recovery |
 | `UiHangProfileTests.cpp` | Provider values and phase labels, one hang spanning two or four callback/HTTP exports, and overlapping hangs on two synthetic threads plus an unlabeled control |
 
 ## Integration Tests

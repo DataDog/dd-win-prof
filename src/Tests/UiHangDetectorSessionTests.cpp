@@ -7,7 +7,6 @@
 #include <condition_variable>
 #include <functional>
 #include <future>
-#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -399,18 +398,6 @@ class UiHangDetectorSessionTests : public ::testing::Test {
 
   static bool IsProbeObserved(const UiHangDetector& detector) {
     return detector._isProcessed.load();
-  }
-
-  static bool WaitForSamplerExclusion(const ThreadInfo& thread) {
-    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
-    do {
-      if (thread._captureState.load(std::memory_order_acquire) &
-          ThreadInfo::CallbackPending) {
-        return true;
-      }
-      std::this_thread::yield();
-    } while (std::chrono::steady_clock::now() < deadline);
-    return false;
   }
 
   // the hang marker is cleared and the session's references are released
@@ -815,43 +802,6 @@ TEST_F(UiHangDetectorSessionTests, ProbeAcknowledgedDuringCaptureStillDeliversIn
   ASSERT_EQ(samples.size(), 2u);
   EXPECT_EQ(samples[0].GetHangId(), id);
   EXPECT_EQ(samples[1].GetHangId(), id);
-}
-
-TEST_F(
-    UiHangDetectorSessionTests, DeliveryDrainsSamplerAndExcludesOnlyTheMonitoredThread
-) {
-  SessionProviders providers;
-  HangCallbacks callbacks;
-  PauseWatchdog delivery;
-  callbacks.onEvent = [&] { delivery.Pause(); };
-  auto detector = StartDetector(41, providers, 0ms, &callbacks);
-  _runtime.truncateStack = true;  // The fake raw hang capture doesn't suspend.
-
-  std::optional<ThreadInfo::StackCaptureScope> admitted(std::in_place, *_pThread);
-  ASSERT_TRUE(static_cast<bool>(*admitted));
-  const auto handle = _pThread->GetOsThreadHandle();
-  const DWORD previousSuspendCount = ::SuspendThread(handle);
-  ASSERT_NE(previousSuspendCount, static_cast<DWORD>(-1));
-  EXPECT_EQ(previousSuspendCount, 0u);
-  _runtime.SetTime(200ms);
-  auto tick = std::async(std::launch::async, [&] { _runtime.RunTick(); });
-  EXPECT_TRUE(WaitForSamplerExclusion(*_pThread));
-  EXPECT_EQ(delivery.entry.wait_for(0ms), std::future_status::timeout);
-
-  EXPECT_EQ(::ResumeThread(handle), previousSuspendCount + 1);
-  admitted.reset();
-  EXPECT_EQ(delivery.entry.wait_for(kTimeout), std::future_status::ready);
-  {
-    ThreadInfo other(::GetCurrentThreadId(), nullptr);
-    ThreadInfo::StackCaptureScope blocked(*_pThread);
-    ThreadInfo::StackCaptureScope unaffected(other);
-    EXPECT_FALSE(static_cast<bool>(blocked));
-    EXPECT_TRUE(static_cast<bool>(unaffected));
-  }
-  delivery.release.set_value();
-  tick.get();
-  ThreadInfo::StackCaptureScope afterDelivery(*_pThread);
-  EXPECT_TRUE(static_cast<bool>(afterDelivery));
 }
 
 TEST_F(UiHangDetectorSessionTests, CallbackRunsBeforeContendedRumLookupCompletes) {

@@ -307,13 +307,8 @@ void StackSamplerLoop::CollectOneThreadSample(
   uint16_t framesCount = MaxFrameCount;
   bool isStackCaptured;
   {
-    ThreadInfo::StackCaptureScope capture(*pThreadInfo);
-    if (!capture) {
-      return;
-    }
-
     // The CONTEXT is both the suspend fence and the mutable unwind seed. Take
-    // only one snapshot and resume before releasing capture admission.
+    // only one snapshot and resume before any RUM lookup or sample allocation.
     CONTEXT seedContext;
     if (!_stackFrameCollector.TrySuspendThread(pThreadInfo, seedContext)) {
       return;

@@ -138,15 +138,16 @@ a UI hang callback.
 
 The watchdog delivers STARTED at threshold detection and ENDED on acknowledgment,
 in order and with the same numeric ID as matching pprof samples. It attempts raw
-stack capture before notification and does not wait on blocking RUM enrichment
-before calling the SDK. It drains any ordinary stack capture of the monitored
-thread and skips new captures of that thread during delivery. Other threads can
-still be sampled. Every endpoint sample has a matching callback attempt if one
-was registered, including during stop. The watchdog may also notify the SDK when
-no sample can be captured or published. Stop keeps the watchdog running until
-the sampler stops, then signals and joins it so any endpoint being processed
-finishes before the SDK can free `user_data`. Stop does not send a synthetic
-ENDED event.
+stack capture and releases its own suspension before calling the SDK, without
+waiting on blocking RUM enrichment. The regular stack sampler runs independently
+and may suspend the monitored UI thread or other application threads during the
+callback. The callback runs synchronously on the watchdog and must not block,
+acquire locks, allocate, or wait or spin for another thread. Every endpoint
+sample has a matching callback attempt if one was registered, including during
+stop. The watchdog may also notify the SDK when no sample can be captured or
+published. Stop keeps the watchdog running until the sampler stops, then signals
+and joins it so any endpoint being processed finishes before the SDK can free
+`user_data`. Stop does not send a synthetic ENDED event.
 
 ### Sample Data Structure
 

@@ -240,9 +240,17 @@ bool ProfilingSession::RegisterWindowsUIHangCallback(
   if (!_isRunning || _pUiHangDetector != nullptr) {
     return false;
   }
-  if (callback == nullptr ? userData != nullptr : _hangCallback != nullptr) {
+
+  // it is not allowed to register a new callback if one is already registered
+  if ((callback != nullptr) && (_hangCallback != nullptr)) {
     return false;
   }
+
+  // it is not allowed to simply change the user data
+  if ((callback == nullptr) && (userData != nullptr)) {
+    return false;
+  }
+
   _hangCallback = callback;
   _hangCallbackUserData = userData;
   return true;

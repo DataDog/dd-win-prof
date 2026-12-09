@@ -73,12 +73,18 @@ enum {
   WINDOWS_UI_HANG_ENDED = 2,
 };
 
-// Called serially on the watchdog.
+// Called synchronously and serially on the watchdog thread. The watchdog has
+// released any suspension it took for stack capture, but the regular sampler
+// can still suspend the monitored UI thread or other application threads.
+// Return promptly without blocking, acquiring locks, allocating, or waiting or
+// spinning for another thread. For example, make a bounded attempt to publish
+// the event to a preallocated, non-blocking queue, then return even if it is full.
+// Do not throw or call lifecycle or registration APIs from this callback.
+//
 // - STARTED is emitted when a UI hang crosses the detection threshold.
 // - ENDED is emitted when the UI thread acknowledges the watchdog's probe.
 // Both carry the same numeric hang ID as the corresponding pprof samples.
 // Stopping while a hang is active does not emit a synthetic ENDED event.
-// The SDK callback restrictions above also apply here.
 typedef void(DD_WIN_PROF_CALL* WindowsUIHangCallback)(
     uint64_t hang_id, uint32_t event, void* user_data
 );

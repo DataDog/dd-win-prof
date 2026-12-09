@@ -352,9 +352,7 @@ void UiHangDetector::DispatchCallback(uint32_t event) noexcept {
     return;
   }
 
-  // The watchdog's own capture has resumed the UI already. Also drain any
-  // ordinary capture of this thread and keep new ones out through delivery.
-  ThreadInfo::HangCallbackScope captureExclusion(*_pThreadInfo);
+  // The watchdog has released its own suspension; the sampler runs independently.
   // Keep the guard active while handling and destroying SDK exceptions as well.
   SdkCallbackScope callbackScope;
   try {
