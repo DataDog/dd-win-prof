@@ -51,6 +51,7 @@ add_library(dd-win-prof SHARED
     SampleValueType.h
     SampleValueTypeProvider.h
     ScopedHandle.h
+    SdkCallbackScope.h
     StackFrameCollector.h
     StackSamplerLoop.h
     StandaloneHttpExporter.h

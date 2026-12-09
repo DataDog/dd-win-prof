@@ -239,12 +239,16 @@ class FakeComponentFactory final : public ISessionComponentFactory {
       uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
-      IRumViewContextProvider* pRumViewContextProvider
+      IRumViewContextProvider* pRumViewContextProvider,
+      WindowsUIHangCallback callback,
+      void* userData
   ) override {
     events.push_back("CreateDetector");
     detectorSessionId = sessionId;
     detectorProbeMessageId = hangProbeMessageId;
     detectorRumViewContextProvider = pRumViewContextProvider;
+    detectorCallback = callback;
+    detectorCallbackUserData = userData;
     return std::make_unique<FakeDetector>(events, faults.monitorWindow, pHangProvider);
   }
 
@@ -265,6 +269,8 @@ class FakeComponentFactory final : public ISessionComponentFactory {
   uint64_t detectorSessionId = 0;
   UINT detectorProbeMessageId = 0;
   IRumViewContextProvider* detectorRumViewContextProvider = nullptr;
+  WindowsUIHangCallback detectorCallback = nullptr;
+  void* detectorCallbackUserData = nullptr;
 };
 
 // What Start creates before any thread runs, with every profiler enabled.
@@ -297,6 +303,8 @@ void DD_WIN_PROF_CALL RecordCallback(const ProfilingData* data, void* userData) 
     ++recorder.finalCallbacks;
   }
 }
+
+void DD_WIN_PROF_CALL IgnoreHangCallback(uint64_t, uint32_t, void*) {}
 
 class ScopedEnvironmentVariable {
  public:
@@ -582,7 +590,12 @@ TEST_F(ProfilingSessionTests, RealComponentsOfSequentialSessionsShareOnlyProcess
 
   Recorder first;
   auto firstSession = CreateSession(first);
+  EXPECT_FALSE(
+      firstSession->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr)
+  );
+  EXPECT_FALSE(firstSession->RegisterWindowsUIHangCallback(nullptr, nullptr));
   ASSERT_TRUE(firstSession->Start());
+  ASSERT_TRUE(firstSession->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr));
   ASSERT_TRUE(firstSession->MonitorWindowHangs(hWnd, ProbeMessageId()));
   // a shutdown stop skips the final export
   firstSession->Stop(true);
@@ -595,7 +608,15 @@ TEST_F(ProfilingSessionTests, RealComponentsOfSequentialSessionsShareOnlyProcess
   auto secondSession = CreateSession(second);
   ASSERT_TRUE(secondSession->Start());
   EXPECT_NE(secondSession->Id(), firstId);
+  EXPECT_TRUE(
+      secondSession->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr)
+  );
+  EXPECT_TRUE(secondSession->RegisterWindowsUIHangCallback(nullptr, nullptr));
   ASSERT_TRUE(secondSession->MonitorWindowHangs(hWnd, ProbeMessageId()));
+  EXPECT_FALSE(
+      secondSession->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr)
+  );
+  EXPECT_FALSE(secondSession->RegisterWindowsUIHangCallback(nullptr, nullptr));
   EXPECT_FALSE(secondSession->MonitorWindowHangs(hWnd, ProbeMessageId()));
   secondSession->Stop();
 
@@ -903,8 +924,15 @@ TEST_F(ProfilingSessionTests, FailedMonitoringReleasesDetectorAndCanBeRetried) {
   ASSERT_TRUE(session->Start());
   _factory.events.clear();
 
+  int original = 0;
+  int updated = 0;
+  ASSERT_TRUE(session->RegisterWindowsUIHangCallback(IgnoreHangCallback, &original));
   _factory.faults.monitorWindow = Fault::ReturnFalse;
   EXPECT_FALSE(session->MonitorWindowHangs(_fakeWindow, kFakeProbeMessageId));
+  EXPECT_EQ(_factory.detectorCallback, IgnoreHangCallback);
+  EXPECT_EQ(_factory.detectorCallbackUserData, &original);
+  EXPECT_TRUE(session->RegisterWindowsUIHangCallback(nullptr, nullptr));
+  ASSERT_TRUE(session->RegisterWindowsUIHangCallback(IgnoreHangCallback, &updated));
   EXPECT_EQ(
       _factory.events,
       (Events{"CreateDetector", "detector.MonitorWindowHangs", "~detector"})
@@ -915,4 +943,41 @@ TEST_F(ProfilingSessionTests, FailedMonitoringReleasesDetectorAndCanBeRetried) {
   // a second window is refused without creating a detector
   EXPECT_FALSE(session->MonitorWindowHangs(_fakeWindow, kFakeProbeMessageId));
   EXPECT_EQ(_factory.events, (Events{"CreateDetector", "detector.MonitorWindowHangs"}));
+  EXPECT_EQ(_factory.detectorCallback, IgnoreHangCallback);
+  EXPECT_EQ(_factory.detectorCallbackUserData, &updated);
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr));
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(nullptr, nullptr));
+}
+
+TEST_F(ProfilingSessionTests, CallbackIsEditableOnlyUntilMonitoringSucceeds) {
+  int original = 0;
+  int rejected = 0;
+  auto session = CreateFakeSession();
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(IgnoreHangCallback, &original));
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(nullptr, nullptr));
+  ASSERT_TRUE(session->Start());
+  EXPECT_TRUE(session->RegisterWindowsUIHangCallback(nullptr, nullptr));
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(nullptr, &rejected));
+  ASSERT_TRUE(session->RegisterWindowsUIHangCallback(IgnoreHangCallback, nullptr));
+  EXPECT_TRUE(session->RegisterWindowsUIHangCallback(nullptr, nullptr));
+  EXPECT_TRUE(session->RegisterWindowsUIHangCallback(nullptr, nullptr));
+  ASSERT_TRUE(session->RegisterWindowsUIHangCallback(IgnoreHangCallback, &original));
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(IgnoreHangCallback, &original));
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(IgnoreHangCallback, &rejected));
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(nullptr, &rejected));
+  ASSERT_TRUE(session->MonitorWindowHangs(_fakeWindow, kFakeProbeMessageId));
+  EXPECT_EQ(_factory.detectorCallback, IgnoreHangCallback);
+  EXPECT_EQ(_factory.detectorCallbackUserData, &original);
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(nullptr, nullptr));
+  session->Stop();
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(nullptr, nullptr));
+  EXPECT_FALSE(session->RegisterWindowsUIHangCallback(IgnoreHangCallback, &original));
+
+  auto restarted = CreateFakeSession();
+  ASSERT_TRUE(restarted->Start());
+  ASSERT_TRUE(restarted->MonitorWindowHangs(_fakeWindow, kFakeProbeMessageId));
+  EXPECT_EQ(_factory.detectorCallback, nullptr);
+  EXPECT_EQ(_factory.detectorCallbackUserData, nullptr);
+  EXPECT_FALSE(restarted->RegisterWindowsUIHangCallback(nullptr, nullptr));
+  EXPECT_FALSE(restarted->RegisterWindowsUIHangCallback(IgnoreHangCallback, &original));
 }

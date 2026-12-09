@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,12 @@ class IRumViewContextProvider {
   // Returns true and fills 'context' with a copy of the current view if active.
   // Returns false if no view is currently active.
   virtual bool GetCurrentViewContext(RumViewContext& context) const = 0;
+
+  // Acquire the immutable view without waiting for its lock or copying strings.
+  // Null means the view is inactive or cannot be read immediately.
+  virtual std::shared_ptr<const RumViewContext> TrySnapshotCurrentView() const {
+    return {};
+  }
 };
 
 class IViewVitalsAccumulator {

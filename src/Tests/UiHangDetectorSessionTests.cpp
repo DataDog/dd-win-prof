@@ -6,6 +6,7 @@
 
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <set>
 #include <string>
 #include <thread>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "ScopedHandle.h"
+#include "SdkCallbackScope.h"
 #include "ThreadList.h"
 #include "UiHangDetector.h"
 #include "UiHangProvider.h"
@@ -38,8 +40,11 @@ MSG Probe(uint64_t sessionId) {
 class HungThread {
  public:
   HungThread()
-      : _release(::CreateEventW(nullptr, TRUE, FALSE, nullptr)),
-        _thread([this] { ::WaitForSingleObject(_release, INFINITE); }) {}
+      : _ready(::CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+        _release(::CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+        _thread([this] { ::SignalObjectAndWait(_ready, _release, INFINITE, FALSE); }) {
+    ::WaitForSingleObject(_ready, INFINITE);
+  }
 
   ~HungThread() {
     ::SetEvent(_release);
@@ -63,26 +68,36 @@ class HungThread {
   }
 
  private:
+  ScopedHandle _ready;
   ScopedHandle _release;
   std::thread _thread;
 };
 
 class FakeRumView : public IRumViewContextProvider {
  public:
-  void Set(const std::string& view) {
+  void Set(const std::string& view) { Set(view, view); }
+
+  void Set(const std::string& id, const std::string& name) {
     std::lock_guard<std::mutex> lock(_mutex);
-    _view = view;
+    _view = std::make_shared<const RumViewContext>(id, name);
   }
 
   bool GetCurrentViewContext(RumViewContext& context) const override {
     std::lock_guard<std::mutex> lock(_mutex);
-    context = {_view, _view};
+    context = *_view;
     return true;
   }
 
+  std::shared_ptr<const RumViewContext> TrySnapshotCurrentView() const override {
+    std::unique_lock lock(_mutex, std::try_to_lock);
+    return lock.owns_lock() ? _view : nullptr;
+  }
+
+  std::unique_lock<std::mutex> LockView() { return std::unique_lock(_mutex); }
+
  private:
   mutable std::mutex _mutex;
-  std::string _view;
+  std::shared_ptr<const RumViewContext> _view;
 };
 
 // the hang samples of one profiling session
@@ -94,6 +109,34 @@ struct SessionProviders {
     std::vector<Sample> samples;
     hangs.MoveSamples(samples);
     return samples;
+  }
+};
+
+struct HangCallbacks {
+  using Events = std::vector<std::pair<uint64_t, uint32_t>>;
+  Events events;
+  std::vector<DWORD> threads;
+  std::function<void()> onEvent;
+
+  static void DD_WIN_PROF_CALL Record(uint64_t id, uint32_t event, void* context) {
+    auto& callbacks = *static_cast<HangCallbacks*>(context);
+    callbacks.events.emplace_back(id, event);
+    callbacks.threads.push_back(::GetCurrentThreadId());
+    if (callbacks.onEvent) {
+      callbacks.onEvent();
+    }
+  }
+};
+
+struct PauseWatchdog {
+  std::promise<void> entered;
+  std::promise<void> release;
+  std::future<void> entry = entered.get_future();
+  std::future<void> resume = release.get_future();
+
+  void Pause() {
+    entered.set_value();
+    EXPECT_EQ(resume.wait_for(kTimeout), std::future_status::ready);
   }
 };
 }  // namespace
@@ -118,7 +161,7 @@ class UiHangDetectorSessionTests : public ::testing::Test {
     }
 
     // lets the watchdog run one loop iteration and waits until it waits again
-    void RunTick() {
+    void RunTick(bool waitForNext = true) {
       std::unique_lock<std::mutex> lock(_mutex);
       if (!WaitLocked(lock, "watchdog wait", [&] { return _waiting > 0; })) {
         return;
@@ -126,9 +169,16 @@ class UiHangDetectorSessionTests : public ::testing::Test {
       size_t waitCount = _waitCount;
       ++_ticks;
       _changed.notify_all();
-      WaitLocked(lock, "watchdog tick", [&] {
-        return _waitCount > waitCount && _waiting > 0;
-      });
+      if (waitForNext) {
+        WaitLocked(lock, "watchdog tick", [&] {
+          return _waitCount > waitCount && _waiting > 0;
+        });
+      }
+    }
+
+    bool WaitForStopSignal() {
+      std::unique_lock lock(_mutex);
+      return WaitLocked(lock, "stop signal", [&] { return !_signaled.empty(); });
     }
 
     // runs while Stop() removes the hook, once the watchdog has exited
@@ -241,6 +291,8 @@ class UiHangDetectorSessionTests : public ::testing::Test {
 
     // Set between ticks, while the watchdog is parked.
     std::function<void()> onTimestamp;
+    std::function<void()> onCapture;
+    bool failCapture = false;
     bool truncateStack = false;
     size_t captures = 0;
     bool CaptureThreadStack(
@@ -250,6 +302,8 @@ class UiHangDetectorSessionTests : public ::testing::Test {
         bool& truncated
     ) override {
       ++captures;
+      if (auto action = std::exchange(onCapture, nullptr)) action();
+      if (failCapture) return false;
       if (!truncateStack)
         return IUiHangDetectorRuntime::CaptureThreadStack(
             thread, frames, count, truncated
@@ -308,18 +362,27 @@ class UiHangDetectorSessionTests : public ::testing::Test {
   }
 
   std::unique_ptr<UiHangDetector> MakeDetector(
-      uint64_t sessionId, SessionProviders& providers
+      uint64_t sessionId, SessionProviders& providers, HangCallbacks* callbacks
   ) {
     return std::unique_ptr<UiHangDetector>(new UiHangDetector(
-        sessionId, kProbeMessage, &providers.hangs, &_rumView, _runtime
+        sessionId,
+        kProbeMessage,
+        &providers.hangs,
+        &_rumView,
+        _runtime,
+        callbacks ? HangCallbacks::Record : nullptr,
+        callbacks
     ));
   }
 
   // monitors the window and posts the first probe at time base
   std::unique_ptr<UiHangDetector> StartDetector(
-      uint64_t sessionId, SessionProviders& providers, std::chrono::milliseconds base
+      uint64_t sessionId,
+      SessionProviders& providers,
+      std::chrono::milliseconds base,
+      HangCallbacks* callbacks = nullptr
   ) {
-    auto detector = MakeDetector(sessionId, providers);
+    auto detector = MakeDetector(sessionId, providers, callbacks);
     _runtime.SetTime(base);
     EXPECT_TRUE(detector->MonitorWindowHangs(kWindow, &_threadList));
     _runtime.RunTick();
@@ -343,6 +406,7 @@ class UiHangDetectorSessionTests : public ::testing::Test {
     EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);
     EXPECT_EQ(detector._hangFrameCount, 0u);
     EXPECT_TRUE(detector._hangView.view_id.empty());
+    EXPECT_EQ(detector._hangViewSnapshot, nullptr);
     EXPECT_EQ(detector._pThreadInfo, nullptr);
     EXPECT_EQ(detector._pHangProvider, nullptr);
     EXPECT_EQ(UiHangDetector::_instance.load(), nullptr);
@@ -361,6 +425,61 @@ class UiHangDetectorSessionTests : public ::testing::Test {
     EXPECT_EQ(values[0], std::chrono::nanoseconds(duration).count());
     EXPECT_FALSE(sample.GetFrames().empty());
     EXPECT_EQ(sample.GetRumViewContext().view_id, "detected-view");
+  }
+
+  void ExpectEndpointFinishesDuringStop(bool recovery) {
+    using namespace std::chrono_literals;
+    SessionProviders providers;
+    HangCallbacks callbacks;
+    PauseWatchdog capture;
+    auto detector = StartDetector(41, providers, 0ms, &callbacks);
+    _runtime.truncateStack = true;
+    uint64_t id = 0;
+    if (recovery) {
+      // Force recovery to capture its own stack so we can pause it before delivery.
+      _runtime.failCapture = true;
+      DetectHang(0ms);
+      id = _pThread->GetCurrentHangId();
+      _runtime.failCapture = false;
+      _runtime.SetTime(300ms);
+      _runtime.Deliver(Probe(41));
+    } else {
+      _runtime.SetTime(200ms);
+    }
+
+    _runtime.onCapture = [&] { capture.Pause(); };
+    _runtime.RunTick(false);
+    const auto atCapture = capture.entry.wait_for(kTimeout);
+    EXPECT_EQ(atCapture, std::future_status::ready);
+    if (!recovery) {
+      id = _pThread->GetCurrentHangId();
+    }
+    if (atCapture == std::future_status::ready) {
+      EXPECT_EQ(callbacks.events.size(), recovery ? 1u : 0u);
+      EXPECT_TRUE(providers.Drain().empty());
+    }
+
+    auto stop = std::async(std::launch::async, [&] { detector->Stop(); });
+    EXPECT_TRUE(_runtime.WaitForStopSignal());
+    EXPECT_EQ(stop.wait_for(50ms), std::future_status::timeout);
+    capture.release.set_value();
+    stop.get();
+
+    ASSERT_NE(id, 0u);
+    HangCallbacks::Events expected{{id, WINDOWS_UI_HANG_STARTED}};
+    if (recovery) {
+      expected.emplace_back(id, WINDOWS_UI_HANG_ENDED);
+    }
+    EXPECT_EQ(callbacks.events, expected);
+    auto samples = providers.Drain();
+    ASSERT_EQ(samples.size(), 1u);
+    EXPECT_EQ(samples[0].GetHangId(), id);
+    if (recovery) {
+      ExpectSample(samples[0], UiHangSampleKind::Recovered, 300ms, 100ms);
+    } else {
+      ExpectSample(samples[0], UiHangSampleKind::Detected, 200ms, 200ms);
+    }
+    ExpectSessionCleared(*detector);
   }
 
   // declared before the runtime, which reports its thread ID as the window's thread
@@ -393,7 +512,8 @@ TEST_F(UiHangDetectorSessionTests, ProbeCarriesSessionId) {
 
 TEST_F(UiHangDetectorSessionTests, AcknowledgementBeforePublicationSkipsHang) {
   SessionProviders providers;
-  auto detector = StartDetector(41, providers, 0ms);
+  HangCallbacks callbacks;
+  auto detector = StartDetector(41, providers, 0ms, &callbacks);
   _pThread->SetLastWaitSampleTimestamp(50ms);
   _runtime.SetTime(200ms);
   // The watchdog saw the probe pending, but has not committed its detection.
@@ -402,11 +522,14 @@ TEST_F(UiHangDetectorSessionTests, AcknowledgementBeforePublicationSkipsHang) {
   _runtime.RunTick();
   EXPECT_EQ(_runtime.Posts().size(), 2u);
   EXPECT_TRUE(providers.Drain().empty());
+  EXPECT_TRUE(callbacks.events.empty());
   EXPECT_EQ(_runtime.captures, 0u);
   EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);
   EXPECT_EQ(_pThread->SetLastWaitSampleTimestamp(0ns), 50ms);
   DetectHang(200ms);
   EXPECT_EQ(providers.Drain().size(), 1u);
+  ASSERT_EQ(callbacks.events.size(), 1u);
+  EXPECT_EQ(callbacks.events.front().second, WINDOWS_UI_HANG_STARTED);
 }
 
 TEST_F(UiHangDetectorSessionTests, DelayedPublicationAdvancesDetectionTimestamp) {
@@ -540,7 +663,9 @@ TEST_F(UiHangDetectorSessionTests, QueuedProbeOfPreviousSessionIsIgnoredAfterRes
 
 TEST_F(UiHangDetectorSessionTests, HangRecoveredBeforeStopEndsOnce) {
   SessionProviders providers;
-  auto detector = StartDetector(41, providers, 0ms);
+  HangCallbacks callbacks;
+  callbacks.onEvent = [&] { _rumView.Set("changed-by-callback"); };
+  auto detector = StartDetector(41, providers, 0ms, &callbacks);
   DetectHang(0ms);
   const auto id = _pThread->GetCurrentHangId();
   _rumView.Set("changed-during-hang");
@@ -565,6 +690,13 @@ TEST_F(UiHangDetectorSessionTests, HangRecoveredBeforeStopEndsOnce) {
   ExpectSample(samples[1], UiHangSampleKind::Recovered, 300ms, 100ms);
   EXPECT_EQ(samples[0].GetHangId(), id);
   EXPECT_EQ(samples[1].GetHangId(), id);
+  EXPECT_GT(id, 0u);
+  EXPECT_EQ(
+      callbacks.events,
+      (HangCallbacks::Events{
+          {id, WINDOWS_UI_HANG_STARTED}, {id, WINDOWS_UI_HANG_ENDED}
+      })
+  );
   EXPECT_TRUE(std::ranges::equal(samples[0].GetFrames(), samples[1].GetFrames()));
   EXPECT_EQ(
       samples[0].GetRumViewContext().view_name, samples[1].GetRumViewContext().view_name
@@ -610,10 +742,207 @@ TEST_F(UiHangDetectorSessionTests, FailedSecondStartUsesFreshRecoveryContext) {
   EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);
 }
 
+TEST_F(UiHangDetectorSessionTests, CallbackDoesNotDependOnCapturingSamples) {
+  SessionProviders providers;
+  HangCallbacks callbacks;
+  auto detector = StartDetector(41, providers, 0ms, &callbacks);
+  _runtime.failCapture = true;
+  DetectHang(0ms);
+  const auto id = _pThread->GetCurrentHangId();
+  ASSERT_NE(id, 0u);
+  EXPECT_EQ(callbacks.events, (HangCallbacks::Events{{id, WINDOWS_UI_HANG_STARTED}}));
+
+  _runtime.SetTime(300ms);
+  _runtime.Deliver(Probe(41));
+  _runtime.RunTick();
+  EXPECT_EQ(_runtime.captures, 2u);
+  EXPECT_TRUE(providers.Drain().empty());
+  EXPECT_EQ(
+      callbacks.events,
+      (HangCallbacks::Events{
+          {id, WINDOWS_UI_HANG_STARTED}, {id, WINDOWS_UI_HANG_ENDED}
+      })
+  );
+}
+
+TEST_F(UiHangDetectorSessionTests, ProbeAcknowledgedDuringCaptureStillDeliversInOrder) {
+  SessionProviders providers;
+  HangCallbacks callbacks;
+  PauseWatchdog capture;
+  DWORD watchdogId = 0;
+  auto detector = StartDetector(41, providers, 0ms, &callbacks);
+  _runtime.onCapture = [&] {
+    watchdogId = ::GetCurrentThreadId();
+    capture.Pause();
+  };
+  _runtime.SetTime(200ms);
+  auto tick = std::async(std::launch::async, [&] { _runtime.RunTick(); });
+  const bool paused = capture.entry.wait_for(kTimeout) == std::future_status::ready;
+  EXPECT_TRUE(paused);
+  const auto id = _pThread->GetCurrentHangId();
+  EXPECT_NE(id, 0u);
+  if (paused) {
+    EXPECT_TRUE(callbacks.events.empty());
+    _runtime.SetTime(300ms);
+    _runtime.Deliver(Probe(41));
+    EXPECT_FALSE(_pThread->IsHangDetected());
+    EXPECT_TRUE(callbacks.events.empty());
+  }
+  capture.release.set_value();
+  tick.get();
+  _runtime.RunTick();
+  EXPECT_EQ(
+      callbacks.events,
+      (HangCallbacks::Events{
+          {id, WINDOWS_UI_HANG_STARTED}, {id, WINDOWS_UI_HANG_ENDED}
+      })
+  );
+  EXPECT_EQ(callbacks.threads, (std::vector<DWORD>{watchdogId, watchdogId}));
+  EXPECT_NE(watchdogId, _uiThread.Id());
+  auto samples = providers.Drain();
+  ASSERT_EQ(samples.size(), 2u);
+  EXPECT_EQ(samples[0].GetHangId(), id);
+  EXPECT_EQ(samples[1].GetHangId(), id);
+}
+
+TEST_F(UiHangDetectorSessionTests, CallbacksAndSamplesDoNotWaitForContendedRumLock) {
+  SessionProviders providers;
+  HangCallbacks callbacks;
+  // Both callbacks must still precede publication of their own sample.
+  callbacks.onEvent = [&] { EXPECT_TRUE(providers.Drain().empty()); };
+  auto detector = StartDetector(41, providers, 0ms, &callbacks);
+  _runtime.truncateStack = true;  // Isolate this test from the OS stack walker.
+  auto viewLock = _rumView.LockView();
+  DetectHang(0ms);
+  const auto id = _pThread->GetCurrentHangId();
+  auto start = providers.Drain();
+  _runtime.SetTime(300ms);
+  _runtime.Deliver(Probe(41));
+  _runtime.RunTick();
+  auto end = providers.Drain();
+  viewLock.unlock();
+
+  detector->Stop();
+  EXPECT_EQ(
+      callbacks.events,
+      (HangCallbacks::Events{
+          {id, WINDOWS_UI_HANG_STARTED}, {id, WINDOWS_UI_HANG_ENDED}
+      })
+  );
+  ASSERT_EQ(start.size(), 1u);
+  ASSERT_EQ(end.size(), 1u);
+  EXPECT_EQ(start[0].GetUiHangSampleKind(), UiHangSampleKind::Detected);
+  EXPECT_EQ(end[0].GetUiHangSampleKind(), UiHangSampleKind::Recovered);
+  for (const Sample* sample : {&start[0], &end[0]}) {
+    EXPECT_EQ(sample->GetHangId(), id);
+    EXPECT_TRUE(sample->GetRumViewContext().view_id.empty());
+    EXPECT_TRUE(sample->GetRumViewContext().view_name.empty());
+  }
+}
+
+TEST_F(UiHangDetectorSessionTests, RecoveryUsesDetectionViewEvenIfStartCaptureFailed) {
+  SessionProviders providers;
+  HangCallbacks callbacks;
+  const std::string idAtDetection(512, 'i');
+  const std::string nameAtDetection(1024, 'n');
+  _rumView.Set(idAtDetection, nameAtDetection);
+  auto detector = StartDetector(41, providers, 0ms, &callbacks);
+  _runtime.truncateStack = true;
+  _runtime.failCapture = true;
+  DetectHang(0ms);
+  const auto id = _pThread->GetCurrentHangId();
+  EXPECT_TRUE(providers.Drain().empty());
+
+  _rumView.Set("later-view");
+  _runtime.failCapture = false;
+  _runtime.SetTime(300ms);
+  _runtime.Deliver(Probe(41));
+  _runtime.RunTick();
+
+  auto samples = providers.Drain();
+  ASSERT_EQ(samples.size(), 1u);
+  EXPECT_EQ(samples[0].GetUiHangSampleKind(), UiHangSampleKind::Recovered);
+  EXPECT_EQ(samples[0].GetHangId(), id);
+  EXPECT_EQ(samples[0].GetRumViewContext().view_id, idAtDetection);
+  EXPECT_EQ(samples[0].GetRumViewContext().view_name, nameAtDetection);
+  EXPECT_EQ(
+      callbacks.events,
+      (HangCallbacks::Events{
+          {id, WINDOWS_UI_HANG_STARTED}, {id, WINDOWS_UI_HANG_ENDED}
+      })
+  );
+}
+
+TEST_F(UiHangDetectorSessionTests, StopJoinsThrowingCallbackAndKeepsStartSample) {
+  struct CallbackFailure : std::runtime_error {
+    explicit CallbackFailure(bool& destroyedInCallback)
+        : std::runtime_error("hang callback failed"),
+          destroyedInCallback(destroyedInCallback) {}
+    ~CallbackFailure() override { destroyedInCallback = SdkCallbackScope::IsActive(); }
+
+    bool& destroyedInCallback;
+  };
+  SessionProviders providers;
+  HangCallbacks callbacks;
+  PauseWatchdog delivery;
+  bool destroyedInCallback = false;
+  callbacks.onEvent = [&] {
+    delivery.Pause();
+    throw CallbackFailure(destroyedInCallback);
+  };
+  auto detector = StartDetector(41, providers, 0ms, &callbacks);
+
+  _runtime.SetTime(200ms);
+  _runtime.RunTick(false);
+  EXPECT_EQ(delivery.entry.wait_for(kTimeout), std::future_status::ready);
+  const auto id = _pThread->GetCurrentHangId();
+  auto stop = std::async(std::launch::async, [&] { detector->Stop(); });
+  EXPECT_TRUE(_runtime.WaitForStopSignal());
+  EXPECT_EQ(stop.wait_for(50ms), std::future_status::timeout);
+  delivery.release.set_value();
+  stop.get();
+  EXPECT_TRUE(destroyedInCallback);
+  EXPECT_EQ(callbacks.events, (HangCallbacks::Events{{id, WINDOWS_UI_HANG_STARTED}}));
+  auto samples = providers.Drain();
+  ASSERT_EQ(samples.size(), 1u);
+  EXPECT_EQ(samples[0].GetHangId(), id);
+  EXPECT_EQ(samples[0].GetUiHangSampleKind(), UiHangSampleKind::Detected);
+  ExpectSessionCleared(*detector);
+}
+
+TEST_F(UiHangDetectorSessionTests, ThrowingCallbackIsNotRetried) {
+  SessionProviders providers;
+  HangCallbacks callbacks;
+  callbacks.onEvent = [] { throw 42; };
+  auto detector = StartDetector(41, providers, 0ms, &callbacks);
+  DetectHang(0ms);
+  const auto id = _pThread->GetCurrentHangId();
+  _runtime.SetTime(300ms);
+  _runtime.Deliver(Probe(41));
+  _runtime.RunTick();
+  _runtime.RunTick();
+  EXPECT_EQ(
+      callbacks.events,
+      (HangCallbacks::Events{
+          {id, WINDOWS_UI_HANG_STARTED}, {id, WINDOWS_UI_HANG_ENDED}
+      })
+  );
+}
+
+TEST_F(UiHangDetectorSessionTests, StopDuringStartCaptureKeepsCallbackAndSamplePaired) {
+  ExpectEndpointFinishesDuringStop(false);
+}
+
+TEST_F(UiHangDetectorSessionTests, StopDuringEndCaptureKeepsCallbackAndSamplePaired) {
+  ExpectEndpointFinishesDuringStop(true);
+}
+
 TEST_F(UiHangDetectorSessionTests, HangActiveAtStopClearsMarkerWithoutEndSample) {
   SessionProviders providers;
-  auto detector = StartDetector(41, providers, 0ms);
+  HangCallbacks callbacks;
+  auto detector = StartDetector(41, providers, 0ms, &callbacks);
   DetectHang(0ms);
+  const auto id = _pThread->GetCurrentHangId();
 
   // an acknowledgement processed while Stop removes the hook still reaches the
   // detector, but the watchdog is gone and does not end the hang
@@ -625,6 +954,7 @@ TEST_F(UiHangDetectorSessionTests, HangActiveAtStopClearsMarkerWithoutEndSample)
   _runtime.SetTime(500ms);
   detector->Stop();
   EXPECT_TRUE(isLateProbeObserved);
+  EXPECT_EQ(callbacks.events, (HangCallbacks::Events{{id, WINDOWS_UI_HANG_STARTED}}));
 
   std::vector<Sample> samples = providers.Drain();
   ASSERT_EQ(samples.size(), 1u);

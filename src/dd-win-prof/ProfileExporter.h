@@ -85,10 +85,6 @@ class ProfileExporter : public IProfileExporter {
   }
   bool IsFinalized() const { return _state == State::Finalized; }
 
-  // True while the calling thread runs the profiling callback. Lifecycle and
-  // registration APIs check it to fail instead of waiting for the lifecycle lock.
-  static bool IsInsideProfilingCallback();
-
   // RUM data read from the record provider for one HTTP export.
   struct RumExportData {
     std::string applicationId;

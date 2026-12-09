@@ -45,6 +45,13 @@ SetupProfilingDataCallback(ProfilingDataCallback callback, void* userData) {
   });
 }
 
+DD_WIN_PROF_API bool DD_WIN_PROF_CALL
+RegisterWindowsUIHangCallback(WindowsUIHangCallback callback, void* userData) {
+  return RunLifecycle([&](Profiler& profiler) {
+    return profiler.RegisterWindowsUIHangCallback(callback, userData);
+  });
+}
+
 DD_WIN_PROF_API const char* GetProfilingErrorMessage(uint32_t result) noexcept {
   switch (static_cast<ProfilingErrorCode>(result)) {
     case ProfilingErrorCode::None:

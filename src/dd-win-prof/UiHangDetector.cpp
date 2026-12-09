@@ -9,6 +9,8 @@
 #include "Log.h"
 #include "OpSysTools.h"
 #include "ProfilingConstants.h"
+#include "ScopedHandle.h"
+#include "SdkCallbackScope.h"
 #include "pch.h"
 
 std::atomic<UiHangDetector*> UiHangDetector::_instance = nullptr;
@@ -92,14 +94,18 @@ UiHangDetector::UiHangDetector(
     uint64_t sessionId,
     UINT hangProbeMessageId,
     UiHangProvider* pHangProvider,
-    IRumViewContextProvider* pRumViewContextProvider
+    IRumViewContextProvider* pRumViewContextProvider,
+    WindowsUIHangCallback callback,
+    void* userData
 )
     : UiHangDetector(
           sessionId,
           hangProbeMessageId,
           pHangProvider,
           pRumViewContextProvider,
-          g_win32Runtime
+          g_win32Runtime,
+          callback,
+          userData
       ) {}
 
 UiHangDetector::UiHangDetector(
@@ -107,7 +113,9 @@ UiHangDetector::UiHangDetector(
     UINT hangProbeMessageId,
     UiHangProvider* pHangProvider,
     IRumViewContextProvider* pRumViewContextProvider,
-    IUiHangDetectorRuntime& runtime
+    IUiHangDetectorRuntime& runtime,
+    WindowsUIHangCallback callback,
+    void* userData
 )
     : _runtime(runtime),
       _sessionId(sessionId),
@@ -115,6 +123,8 @@ UiHangDetector::UiHangDetector(
       _hWnd(nullptr),
       _pHangProvider(pHangProvider),
       _pRumViewContextProvider(pRumViewContextProvider),
+      _callback(callback),
+      _callbackUserData(userData),
       _isHookInstalled(false),
       _stopEvent(nullptr),
       _pWatchdogThread(nullptr),
@@ -338,6 +348,23 @@ void UiHangDetector::Deactivate() noexcept {
   _pThreadInfo.reset();
 }
 
+void UiHangDetector::DispatchCallback(uint32_t event) noexcept {
+  if (_callback == nullptr) {
+    return;
+  }
+
+  // The watchdog has released its own suspension; the sampler runs independently.
+  // Keep the guard active while handling and destroying SDK exceptions as well.
+  SdkCallbackScope callbackScope;
+  try {
+    _callback(_currentHangId, event, _callbackUserData);
+  } catch (const std::exception& error) {
+    WarnNoexcept("UI hang callback threw: ", error.what());
+  } catch (...) {
+    WarnNoexcept("UI hang callback threw.");
+  }
+}
+
 void UiHangDetector::Stop() noexcept {
   _isStopped = true;
   Deactivate();
@@ -352,6 +379,7 @@ void UiHangDetector::ClearHang() {
   _currentHangId = 0;
   _hangFrameCount = 0;
   _hangView = {};
+  _hangViewSnapshot.reset();
 }
 
 bool IUiHangDetectorRuntime::CaptureThreadStack(
@@ -367,13 +395,11 @@ bool IUiHangDetectorRuntime::CaptureThreadStack(
   if (!collector.TrySuspendThread(thread, seedContext)) {
     return false;
   }
-  bool captured =
-      collector.CaptureStack(handle, seedContext, frames, framesCount, isTruncated);
-  ::ResumeThread(handle);
-  return captured;
+  ResumeThreadOnExit resume(handle);
+  return collector.CaptureStack(handle, seedContext, frames, framesCount, isTruncated);
 }
 
-bool UiHangDetector::CaptureHangContext() {
+bool UiHangDetector::CaptureHangStack() noexcept try {
   bool isTruncated = false;
   uint16_t framesCount = MaxFrameCount;
   if (!_runtime.CaptureThreadStack(
@@ -389,25 +415,58 @@ bool UiHangDetector::CaptureHangContext() {
   }
 
   _hangFrameCount = framesCount;
-  if (!_pRumViewContextProvider->GetCurrentViewContext(_hangView)) {
-    _hangView = {};
-  }
   return true;
+} catch (...) {
+  // A failed capture must not keep the corresponding event from the SDK.
+  return false;
+}
+
+void UiHangDetector::EmitHangEndpoint(
+    bool startHang,
+    std::chrono::nanoseconds timestamp,
+    std::chrono::nanoseconds duration
+) noexcept {
+  if (startHang && _callback != nullptr) {
+    // Take one allocation-free snapshot at detection, even if capture fails.
+    // Never wait for the RUM lock or substitute a later view on recovery.
+    try {
+      _hangViewSnapshot = _pRumViewContextProvider->TrySnapshotCurrentView();
+    } catch (...) {
+      // An unavailable snapshot is equivalent to having no view for this hang.
+    }
+  }
+
+  // Reuse the start stack or retry capture once on recovery. Monitoring without
+  // a callback still uses the normal view lookup when it first captures a stack.
+  const bool capturedStack = _hangFrameCount == 0 && CaptureHangStack();
+
+  // Notify before copying view strings or publishing the sample.
+  // Stop waits for this whole endpoint: if we publish a sample, we must have
+  // attempted its callback whenever one was registered.
+  DispatchCallback(startHang ? WINDOWS_UI_HANG_STARTED : WINDOWS_UI_HANG_ENDED);
+  AddHangSample(startHang, timestamp, duration, capturedStack && _callback == nullptr);
 }
 
 void UiHangDetector::AddHangSample(
     bool startHang,
     std::chrono::nanoseconds timestamp,
-    std::chrono::nanoseconds duration
-) {
-  // Normally both endpoints use the start context. If capture failed at detection,
-  // recovery gets one fresh attempt, still using the same hang ID.
-  if (_hangFrameCount == 0 && !CaptureHangContext()) {
+    std::chrono::nanoseconds duration,
+    bool needsView
+) noexcept try {
+  if (_hangFrameCount == 0) {
     Log::Debug("UI hang ", startHang ? "start" : "end", " stack capture failed");
     return;
   }
+  if (needsView) {
+    RumViewContext view;
+    if (_pRumViewContextProvider->GetCurrentViewContext(view)) {
+      _hangView = std::move(view);
+    }
+  }
   Sample sample(timestamp, _pThreadInfo, _hangStartCallstack.data(), _hangFrameCount);
-  sample.SetRumViewContext(RumViewContext(_hangView));
+  sample.SetRumViewContext(
+      RumViewContext(_hangViewSnapshot ? *_hangViewSnapshot : _hangView)
+  );
   _pHangProvider->Add(std::move(sample), duration, startHang, _currentHangId);
 
   Log::Debug(
@@ -419,6 +478,10 @@ void UiHangDetector::AddHangSample(
   );
 
   // TODO: figure out if we want to add a Hang count RUM vital
+} catch (const std::exception& error) {
+  WarnNoexcept("Failed to add a UI hang sample: ", error.what());
+} catch (...) {
+  WarnNoexcept("Failed to add a UI hang sample.");
 }
 
 // Run on the monitored window's thread, called from the message hook
@@ -512,7 +575,7 @@ void UiHangDetector::WatchdogLoop() {
           {
             // Commit the entire transition against the hook's acknowledgement.
             // Never post a message or suspend the UI thread while holding this lock.
-            std::lock_guard<std::mutex> lock(_instanceMutex);
+            std::lock_guard hookLock(_instanceMutex);
             if (_isProcessed.load()) {
               continue;  // already responsive: no hang, post again next tick
             }
@@ -526,7 +589,7 @@ void UiHangDetector::WatchdogLoop() {
           // we assume that the hang started AFTER the last non-hang check
           // --> it is overcounting at most of 1/2 tick
           _initialHangDuration = now - _lastNoHangTimestamp;
-          AddHangSample(true, now, _initialHangDuration);
+          EmitHangEndpoint(true, now, _initialHangDuration);
         } else {
           // no hang detected yet, but we are still probing the UI thread responsiveness
           _lastNoHangTimestamp = now;
@@ -544,7 +607,7 @@ void UiHangDetector::WatchdogLoop() {
           timestamp = _hangDetectionTimestamp + 1ns;
         }
         std::chrono::nanoseconds hangDuration = timestamp - _hangDetectionTimestamp;
-        AddHangSample(false, timestamp, hangDuration);
+        EmitHangEndpoint(false, timestamp, hangDuration);
 
         // The hook already cleared the sampled marker at timestamp. Retire the
         // detector's copy only after emitting the matching recovery endpoint.

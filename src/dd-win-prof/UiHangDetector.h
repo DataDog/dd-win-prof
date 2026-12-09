@@ -13,6 +13,7 @@
 #include "StackFrameCollector.h"
 #include "ThreadList.h"
 #include "UiHangProvider.h"
+#include "internal/dd-win-rum-private.h"
 #include "pch.h"
 
 // Runtime services used by UiHangDetector. Tests provide their own implementation to
@@ -46,7 +47,7 @@ class IUiHangDetectorRuntime {
   ) = 0;
 
   virtual std::chrono::nanoseconds GetHighPrecisionTimestamp() = 0;
-  // The target is running again before this returns, including on failure.
+  // Releases its own suspension of the target before returning, even on failure.
   virtual bool CaptureThreadStack(
       const std::shared_ptr<ThreadInfo>& thread,
       uint64_t* frames,
@@ -64,6 +65,7 @@ class IUiHangDetector {
   virtual ~IUiHangDetector() = default;
 
   virtual bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noexcept = 0;
+  // Joins the watchdog after any endpoint it is processing finishes.
   virtual void Stop() noexcept = 0;
 };
 
@@ -86,7 +88,9 @@ class UiHangDetector : public IUiHangDetector {
       uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
-      IRumViewContextProvider* pRumViewContextProvider
+      IRumViewContextProvider* pRumViewContextProvider,
+      WindowsUIHangCallback callback,
+      void* userData
   );
   ~UiHangDetector() noexcept override;
 
@@ -102,7 +106,9 @@ class UiHangDetector : public IUiHangDetector {
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
       IRumViewContextProvider* pRumViewContextProvider,
-      IUiHangDetectorRuntime& runtime
+      IUiHangDetectorRuntime& runtime,
+      WindowsUIHangCallback callback = nullptr,
+      void* userData = nullptr
   );
 
   // Passed to the message hook, which can still call it after Stop() removed the
@@ -114,13 +120,20 @@ class UiHangDetector : public IUiHangDetector {
   void ProcessMessage(const MSG& message);
   void WatchdogLoop();
   bool PostProbeMessage();
-  bool CaptureHangContext();
+  bool CaptureHangStack() noexcept;
   void ClearHang();
-  void AddHangSample(
+  void EmitHangEndpoint(
       bool startHang,
       std::chrono::nanoseconds timestamp,
       std::chrono::nanoseconds duration
-  );
+  ) noexcept;
+  void AddHangSample(
+      bool startHang,
+      std::chrono::nanoseconds timestamp,
+      std::chrono::nanoseconds duration,
+      bool needsView
+  ) noexcept;
+  void DispatchCallback(uint32_t event) noexcept;
 
  private:
   enum class WatchdogState : uint8_t {
@@ -146,6 +159,8 @@ class UiHangDetector : public IUiHangDetector {
   HWND _hWnd;
   UiHangProvider* _pHangProvider = nullptr;
   IRumViewContextProvider* _pRumViewContextProvider = nullptr;
+  const WindowsUIHangCallback _callback;
+  void* const _callbackUserData;
 
   std::shared_ptr<ThreadInfo> _pThreadInfo = nullptr;
   bool _isHookInstalled;
@@ -165,6 +180,7 @@ class UiHangDetector : public IUiHangDetector {
   std::array<uint64_t, MaxFrameCount> _hangStartCallstack;
   uint16_t _hangFrameCount{0};
   RumViewContext _hangView;
+  std::shared_ptr<const RumViewContext> _hangViewSnapshot;
 
   // timestamp when the probe message was processed
   std::atomic<std::chrono::nanoseconds> _processedProbeTimestamp;

@@ -731,7 +731,9 @@ TEST_F(UiHangDetectorLifetimeTests, UnusedDetectorTouchesNothing) {
 }
 
 TEST_F(UiHangDetectorLifetimeTests, PublicConstructorUsesProductionRuntime) {
-  UiHangDetector detector(kSessionId, kProbeMessage, &_hangProvider, &_rumViewProvider);
+  UiHangDetector detector(
+      kSessionId, kProbeMessage, &_hangProvider, &_rumViewProvider, nullptr, nullptr
+  );
   detector.Stop();
 }
 

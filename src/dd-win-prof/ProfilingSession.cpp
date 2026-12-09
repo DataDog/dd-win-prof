@@ -89,10 +89,17 @@ class DefaultComponentFactory final : public ISessionComponentFactory {
       uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
-      IRumViewContextProvider* pRumViewContextProvider
+      IRumViewContextProvider* pRumViewContextProvider,
+      WindowsUIHangCallback callback,
+      void* userData
   ) override {
     return std::make_unique<UiHangDetector>(
-        sessionId, hangProbeMessageId, pHangProvider, pRumViewContextProvider
+        sessionId,
+        hangProbeMessageId,
+        pHangProvider,
+        pRumViewContextProvider,
+        callback,
+        userData
     );
   }
 };
@@ -213,7 +220,12 @@ bool ProfilingSession::MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId) {
   }
 
   auto pUiHangDetector = _factory.CreateUiHangDetector(
-      _id, hangProbeMessageId, _pUiHangProvider.get(), _services.rumViewContextProvider
+      _id,
+      hangProbeMessageId,
+      _pUiHangProvider.get(),
+      _services.rumViewContextProvider,
+      _hangCallback,
+      _hangCallbackUserData
   );
   if (!pUiHangDetector->MonitorWindowHangs(hWnd, _services.threadList)) {
     return false;
@@ -222,15 +234,33 @@ bool ProfilingSession::MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId) {
   return true;
 }
 
+bool ProfilingSession::RegisterWindowsUIHangCallback(
+    WindowsUIHangCallback callback, void* userData
+) {
+  if (!_isRunning || _pUiHangDetector != nullptr) {
+    return false;
+  }
+
+  // it is not allowed to register a new callback if one is already registered
+  if ((callback != nullptr) && (_hangCallback != nullptr)) {
+    return false;
+  }
+
+  // it is not allowed to simply change the user data
+  if ((callback == nullptr) && (userData != nullptr)) {
+    return false;
+  }
+
+  _hangCallback = callback;
+  _hangCallbackUserData = userData;
+  return true;
+}
+
 void ProfilingSession::Stop(bool shutdownOngoing) {
   if (!std::exchange(_isRunning, false)) {
     return;
   }
 
-  // no periodic export once the process is shutting down
-  if (shutdownOngoing) {
-    _pSamplesCollector->SignalShutdown();
-  }
   TearDown(shutdownOngoing ? Release::ShutdownStop : Release::Stop);
 }
 
@@ -240,9 +270,15 @@ void ProfilingSession::TearDown(Release release) {
   const bool isStop = (release == Release::Stop) || (release == Release::ShutdownStop);
   const bool shutdownOngoing = (release == Release::ShutdownStop);
 
+  // no periodic export once the process is shutting down
+  if (shutdownOngoing) {
+    _pSamplesCollector->SignalShutdown();
+  }
+
   // Stop the sampler before the UI hang detector: an active hang must keep
   // suppressing wait samples until sampling ends, and detector teardown resets the
-  // UI thread's hang marker and wait timestamp.
+  // UI thread's hang marker and wait timestamp. Until the watchdog exits, any
+  // endpoint it processes still attempts both the callback and the sample.
   if (_pStackSamplerLoop != nullptr) {
     _pStackSamplerLoop->Stop();
     _pStackSamplerLoop.reset();
