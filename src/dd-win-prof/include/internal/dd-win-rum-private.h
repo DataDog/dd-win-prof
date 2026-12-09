@@ -37,7 +37,7 @@ typedef struct ProfilingData {
 // Periodic calls run on the exporter thread; final export runs on the stopping thread.
 // SDK callbacks must return promptly and must not throw across this C boundary.
 // Do not wait on the monitored UI thread or on work that could be blocked in a
-// lifecycle or unregister call. Direct lifecycle and registration calls from either
+// lifecycle call. Direct lifecycle and registration calls from either
 // SDK callback fail without effect; StopProfiler returns without stopping.
 // Preparation errors can follow a delivered profile. Failed deliveries are not retried.
 // Errors do not stop profiling.
@@ -73,21 +73,25 @@ enum {
   WINDOWS_UI_HANG_ENDED = 2,
 };
 
-// Called serially on the watchdog. STARTED marks threshold detection; ENDED marks
-// the UI thread's acknowledgment. Both carry the same numeric ID as matching pprof
-// samples. An active hang is not replayed or synthetically ended.
+// Called serially on the watchdog.
+// - STARTED is emitted when a UI hang crosses the detection threshold.
+// - ENDED is emitted when the UI thread acknowledges the watchdog's probe.
+// Both carry the same numeric hang ID as the corresponding pprof samples.
+// Stopping while a hang is active does not emit a synthetic ENDED event.
 // The SDK callback restrictions above also apply here.
 typedef void(DD_WIN_PROF_CALL* WindowsUIHangCallback)(
     uint64_t hang_id, uint32_t event, void* user_data
 );
 
-// Available only after successful MonitorWindowHangs in the current session.
-// A non-null callback claims an empty slot and may use a null context.
-// (NULL, NULL) unregisters and waits for admitted delivery, even if already empty.
-// Other calls fail without changing the slot. Unregister leaves monitoring active.
-// The profiler never owns user_data; it is safe to free after successful unregister
-// or explicit StopProfiler returns outside an SDK callback. Registration does not
-// survive stop/start.
+// Call after successful StartProfiler and before successful MonitorWindowHangs.
+// A non-null callback may use null user_data. To replace a callback, first unregister
+// it with (NULL, NULL), which succeeds even when no callback was registered.
+// (NULL, non-NULL) is rejected without changing the current callback or user_data.
+// Failed monitoring leaves registration editable. Once monitoring starts successfully,
+// both registration and unregistration fail, even if no callback was registered.
+// The profiler never owns user_data. It is safe to free after successful unregister
+// or after explicit StopProfiler returns outside an SDK callback. Stop waits for
+// any picked-up notification to finish. A new session starts without a callback.
 DD_WIN_PROF_API bool DD_WIN_PROF_CALL
 RegisterWindowsUIHangCallback(WindowsUIHangCallback callback, void* user_data);
 

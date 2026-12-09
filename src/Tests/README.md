@@ -31,7 +31,8 @@ build\src\Tests\Debug\Tests.exe
 | File | Description |
 |------|-------------|
 | `ConfigurationTests.cpp` | `Configuration` class defaults, env var handling, `ResetToDefaults`, `InitializeConfiguration`, `noEnvVars` mode, `ProfilerConfig` zero-init defaults |
-| `ProfilingDataCallbackTests.cpp` | SDK callback registration and delivery, atomic setup commit, lifecycle serialization, lifecycle and registration calls rejected from the callback, encoding errors |
+| `ProfilingDataCallbackTests.cpp` | Profile-data callback registration and delivery, atomic setup commit, lifecycle serialization, reentry rejected from both SDK callbacks, encoding errors |
+| `ProfilingSessionTests.cpp` | Session start and stop order, monitoring activation and retry, UI hang callback configuration before monitoring and reset across sessions |
 | `ProfileExporterTests.cpp` | `ProfileExporter` initialization (including failure, rollback and retry), tag preparation, defaults-only and API-overridden configs, HTTP delivery, exactly-once final export and its statuses, `SamplesCollector::Stop` final status |
 | `PprofAggregatorTests.cpp` | libdatadog pprof aggregation, sample types, profile serialization |
 | `SymbolicationTests.cpp` | Call stack symbolization and function name resolution |
@@ -42,7 +43,7 @@ build\src\Tests\Debug\Tests.exe
 | `ThreadListTests.cpp` | Thread registration, iteration and session reset, including the atomic current hang ID |
 | `RumContextTests.cpp` | RUM context structs, `Profiler` RUM state management, `Sample` view context, `ProfileExporter` RUM tags/labels |
 | `UiHangDetectorLifetimeTests.cpp` | `UiHangDetector` activation rollback and retry for each stage, active-instance lifetime, teardown order, and hook callback or probe post racing `Stop`/destruction, driven through a fake runtime |
-| `UiHangDetectorSessionTests.cpp` | Stale probes, increasing hang IDs across restarts, stop without recovery, reuse of the start stack and view, and fresh recovery capture after a failed start |
+| `UiHangDetectorSessionTests.cpp` | Stale probes, increasing hang IDs across restarts, watchdog event order and matching sample IDs, stack capture exclusion, RUM lookup ordering, and stop waiting for callback completion without synthetic recovery |
 | `UiHangProfileTests.cpp` | Provider values and phase labels, one hang spanning two or four callback/HTTP exports, and overlapping hangs on two synthetic threads plus an unlabeled control |
 
 ## Integration Tests

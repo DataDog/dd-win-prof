@@ -28,6 +28,7 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 
 **`include/internal/dd-win-rum-private.h`** - SDK-internal API shipped for dependency consumers
 - Exports `SetupProfilingDataCallback()` for SDK-managed profile delivery
+- Exports `RegisterWindowsUIHangCallback()` for UI hang detection and recovery notifications
 - Exports `SetRumSession()` and `SetRumView()` for fine-grained RUM context management
 - Pass `nullptr` to `SetRumSession()` to end the current session
 
@@ -36,12 +37,11 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 **`Profiler.cpp/.h`** - Central coordinator and singleton
 - The singleton is process-scoped; each start/stop pair creates and destroys a separate profiling session
 - Serializes lifecycle operations and resets process-scoped thread sampling state between sessions
-- UI-hang registration is session-scoped and must be repeated after a restart
 - Owns the process state: committed configuration, callback registration, `ThreadList`, RUM state, UI probe message ID, and at most one running `ProfilingSession`
 - Handles profiler startup/shutdown sequences
 
 **`ProfilingSession.cpp/.h`** - The components of one run, created by Start and destroyed by Stop
-- Owns the configuration and callback snapshots, the providers, `ProfileExporter`, `SamplesCollector`, `StackSamplerLoop`, and the optional `UiHangDetector`
+- Owns the configuration, profile-data callback snapshot, UI hang callback configuration, providers, `ProfileExporter`, `SamplesCollector`, `StackSamplerLoop`, and optional `UiHangDetector`
 - Start creates providers, exporter, collector and sampler, then starts the collector workers and the sampler thread; a failure releases them in reverse order without final export
 - Stop order: sampler, UI hang detector, collector with the final export, exporter, providers. An active hang therefore suppresses wait accounting until sampling ends.
 
@@ -128,6 +128,23 @@ boundary can fall on either side. An intermediate export can contain only labele
 ordinary samples for that hang. Stopping or exiting during a hang does not
 manufacture a recovery event or charge the remaining duration.
 
+For SDK notifications, call `StartProfiler()` → optionally
+`RegisterWindowsUIHangCallback()` → `MonitorWindowHangs(hwnd)`. The running session
+allows one callback and its caller-owned `user_data` before monitoring succeeds.
+Pass `(NULL, NULL)` to clear it, even if none was registered. A failed monitor
+attempt leaves registration editable. Once monitoring succeeds, the detector's
+callback pair is fixed, even if no callback was registered. Restart starts without
+a UI hang callback.
+
+The watchdog delivers STARTED at threshold detection and ENDED on acknowledgment,
+in order and with the same numeric ID as matching pprof samples. It attempts raw
+stack capture before notification and does not wait on blocking RUM enrichment
+before calling the SDK. It drains any ordinary stack capture of the monitored
+thread and skips new captures of that thread during delivery. Other threads can
+still be sampled. Stop disables new notifications before stopping the sampler and
+joins the watchdog, which lets any picked-up invocation finish before the SDK
+can free `user_data`. Stop does not send a synthetic ENDED event.
+
 ### Sample Data Structure
 
 **`Sample.cpp/.h`** - Individual sample representation
@@ -202,7 +219,7 @@ manufacture a recovery event or charge the remaining duration.
 
 - **Main Application Threads**: Monitored and sampled
 - **DD_StackSampler**: Performs periodic stack sampling (every 10ms)
-- **DD_UI_Hang**: Posts probes and records UI hang endpoints for the monitored window
+- **DD_UI_Hang**: Posts probes, records UI hang endpoints, and delivers SDK hang notifications for the monitored window
 - **DD_worker**: Collects samples from providers (every 60ms) 
 - **DD_exporter**: Exports profiles to backend (every 60s)
 
@@ -216,9 +233,9 @@ Configuration is managed in `Configuration.cpp`. Values come from two sources, w
 
 **Compatibility**: The lifecycle and SDK-private callback APIs use C linkage. `ProfilingData.struct_size` supports append-only extension, and `DD_WIN_PROF_CALL` makes the callback calling convention explicit. Seven zero-filled reserved bytes make the one-byte `is_last` tail occupy a full 64-bit unit; future fields are appended after that array so they increase `struct_size` instead of consuming implicit tail padding.
 
-**SDK callback registration**: `Profiler` stores the function pointer and caller-owned context registered through `SetupProfilingDataCallback()`. `(NULL, NULL)` unregisters; `(NULL, non-NULL)` is rejected without replacing the previous registration. Registration survives configuration resets and stop/start cycles. Each `ProfileExporter` snapshots both pointers for its run. Stop and unregister before destroying the context.
+**Profile-data callback registration**: `Profiler` stores the function pointer and caller-owned `user_data` registered through `SetupProfilingDataCallback()`. `(NULL, NULL)` unregisters; `(NULL, non-NULL)` is rejected without replacing the previous registration. Registration survives configuration resets and stop/start cycles. Each `ProfileExporter` snapshots both pointers for its run. Stop and unregister before freeing `user_data`.
 
-**Lifecycle serialization**: setup, registration, start, stop and `MonitorWindowHangs()` take the profiler's lifecycle lock, so they wait for one another. Setup and registration fail while the profiler runs. Calls made from the callback itself fail immediately, without taking the lock: Stop holds it while the final export runs the callback on the stopping thread and while it waits for a periodic export on the exporter thread. `ProfileExporter` marks the thread running the callback with a `thread_local` flag, so calls from other threads still wait normally.
+**Lifecycle serialization**: setup, registration, start, stop and `MonitorWindowHangs()` take the profiler's lifecycle lock, so they wait for one another. Setup and profile-data callback registration fail while the profiler runs; UI hang callback registration is only allowed in a running session before successful monitoring. A shared thread-local guard rejects direct lifecycle and registration calls from either SDK callback before taking the lock: Stop may run the final profile-data callback inline or wait for the exporter or watchdog. Calls from other threads still wait normally.
 
 **Callback delivery and errors**: `ProfilingData.pprof_bytes` is immutable, library-owned, and valid only during the synchronous callback. Retaining consumers copy it before returning. `ProfilingData.result` is zero for a profile; errors have null bytes and size zero. `GetProfilingErrorMessage(uint32_t)` returns static explanatory text, including a fallback for unknown codes. Final export errors have `is_last` set, just like final profiles. An unexpected exception during the final export is reported as `ProfilingErrorCode::InternalError` (5), unless the callback was already invoked for that attempt, so consumers always receive exactly one `is_last` callback per session. Errors do not trigger automatic shutdown.
 

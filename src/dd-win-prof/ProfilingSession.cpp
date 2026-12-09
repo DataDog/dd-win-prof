@@ -89,10 +89,17 @@ class DefaultComponentFactory final : public ISessionComponentFactory {
       uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
-      IRumViewContextProvider* pRumViewContextProvider
+      IRumViewContextProvider* pRumViewContextProvider,
+      WindowsUIHangCallback callback,
+      void* userData
   ) override {
     return std::make_unique<UiHangDetector>(
-        sessionId, hangProbeMessageId, pHangProvider, pRumViewContextProvider
+        sessionId,
+        hangProbeMessageId,
+        pHangProvider,
+        pRumViewContextProvider,
+        callback,
+        userData
     );
   }
 };
@@ -213,7 +220,12 @@ bool ProfilingSession::MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId) {
   }
 
   auto pUiHangDetector = _factory.CreateUiHangDetector(
-      _id, hangProbeMessageId, _pUiHangProvider.get(), _services.rumViewContextProvider
+      _id,
+      hangProbeMessageId,
+      _pUiHangProvider.get(),
+      _services.rumViewContextProvider,
+      _hangCallback,
+      _hangCallbackUserData
   );
   if (!pUiHangDetector->MonitorWindowHangs(hWnd, _services.threadList)) {
     return false;
@@ -225,8 +237,15 @@ bool ProfilingSession::MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId) {
 bool ProfilingSession::RegisterWindowsUIHangCallback(
     WindowsUIHangCallback callback, void* userData
 ) {
-  return _isRunning && _pUiHangDetector != nullptr &&
-         _pUiHangDetector->RegisterCallback(callback, userData);
+  if (!_isRunning || _pUiHangDetector != nullptr) {
+    return false;
+  }
+  if (callback == nullptr ? userData != nullptr : _hangCallback != nullptr) {
+    return false;
+  }
+  _hangCallback = callback;
+  _hangCallbackUserData = userData;
+  return true;
 }
 
 void ProfilingSession::Stop(bool shutdownOngoing) {
@@ -244,7 +263,7 @@ void ProfilingSession::TearDown(Release release) {
   const bool shutdownOngoing = (release == Release::ShutdownStop);
 
   if (_pUiHangDetector != nullptr) {
-    _pUiHangDetector->CloseCallbackAdmission();
+    _pUiHangDetector->DisableCallbackDelivery();
   }
   // no periodic export once the process is shutting down
   if (shutdownOngoing) {

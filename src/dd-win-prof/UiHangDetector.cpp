@@ -93,14 +93,18 @@ UiHangDetector::UiHangDetector(
     uint64_t sessionId,
     UINT hangProbeMessageId,
     UiHangProvider* pHangProvider,
-    IRumViewContextProvider* pRumViewContextProvider
+    IRumViewContextProvider* pRumViewContextProvider,
+    WindowsUIHangCallback callback,
+    void* userData
 )
     : UiHangDetector(
           sessionId,
           hangProbeMessageId,
           pHangProvider,
           pRumViewContextProvider,
-          g_win32Runtime
+          g_win32Runtime,
+          callback,
+          userData
       ) {}
 
 UiHangDetector::UiHangDetector(
@@ -108,7 +112,9 @@ UiHangDetector::UiHangDetector(
     UINT hangProbeMessageId,
     UiHangProvider* pHangProvider,
     IRumViewContextProvider* pRumViewContextProvider,
-    IUiHangDetectorRuntime& runtime
+    IUiHangDetectorRuntime& runtime,
+    WindowsUIHangCallback callback,
+    void* userData
 )
     : _runtime(runtime),
       _sessionId(sessionId),
@@ -116,6 +122,8 @@ UiHangDetector::UiHangDetector(
       _hWnd(nullptr),
       _pHangProvider(pHangProvider),
       _pRumViewContextProvider(pRumViewContextProvider),
+      _callback(callback),
+      _callbackUserData(userData),
       _isHookInstalled(false),
       _stopEvent(nullptr),
       _pWatchdogThread(nullptr),
@@ -339,80 +347,38 @@ void UiHangDetector::Deactivate() noexcept {
   _pThreadInfo.reset();
 }
 
-bool UiHangDetector::RegisterCallback(WindowsUIHangCallback callback, void* userData) {
-  std::unique_lock lock(_callbackMutex);
-  if (_callbackAdmissionClosed) {
-    return false;
-  }
-  if (callback == nullptr) {
-    if (userData != nullptr) {
-      return false;
-    }
-    _callback = nullptr;
-    _callbackUserData = nullptr;
-    _callbackDrained.wait(lock, [this] { return !_callbackInFlight; });
-    return true;
-  }
-  if (_callback != nullptr) {
-    return false;
-  }
-  ++_callbackGeneration;
-  _callback = callback;
-  _callbackUserData = userData;
-  return true;
+void UiHangDetector::DisableCallbackDelivery() noexcept {
+  _callbackDeliveryDisabled.store(true, std::memory_order_release);
 }
 
-void UiHangDetector::CloseCallbackAdmission() noexcept {
-  std::lock_guard lock(_callbackMutex);
-  _callbackAdmissionClosed = true;
-  _callback = nullptr;
-  _callbackUserData = nullptr;
-}
-
-bool UiHangDetector::DispatchCallback(uint64_t generation, uint32_t event) noexcept {
-  if (generation == 0) {
-    return false;
+void UiHangDetector::DispatchCallback(uint32_t event) noexcept {
+  if (_callback == nullptr ||
+      _callbackDeliveryDisabled.load(std::memory_order_acquire)) {
+    return;
   }
-
-  WindowsUIHangCallback callback;
-  void* userData;
-  {
-    std::lock_guard lock(_callbackMutex);
-    if (_callback == nullptr || _callbackGeneration != generation) {
-      return false;
-    }
-    _callbackInFlight = true;
-    callback = _callback;
-    userData = _callbackUserData;
-  }
-
-  struct Completion {
-    UiHangDetector& detector;
-    ~Completion() {
-      std::lock_guard lock(detector._callbackMutex);
-      detector._callbackInFlight = false;
-      detector._callbackDrained.notify_all();
-    }
-  } completion{*this};
 
   // The watchdog's own capture has resumed the UI already. Also drain any
   // ordinary capture of this thread and keep new ones out through delivery.
   ThreadInfo::HangCallbackScope captureExclusion(*_pThreadInfo);
+  // Stop may have begun while draining a capture. Once picked up here, the
+  // invocation may finish; the watchdog join protects the caller's user_data.
+  if (_callbackDeliveryDisabled.load(std::memory_order_acquire)) {
+    return;
+  }
+
   // Keep the guard active while handling and destroying SDK exceptions as well.
   SdkCallbackScope callbackScope;
   try {
-    callback(_currentHangId, event, userData);
+    _callback(_currentHangId, event, _callbackUserData);
   } catch (const std::exception& error) {
     WarnNoexcept("UI hang callback threw: ", error.what());
   } catch (...) {
     WarnNoexcept("UI hang callback threw.");
   }
-  // An admitted call counts as dispatched even if it threw. The event is not retried.
-  return true;
 }
 
 void UiHangDetector::Stop() noexcept {
-  CloseCallbackAdmission();
+  DisableCallbackDelivery();
   _isStopped = true;
   Deactivate();
 
@@ -470,16 +436,16 @@ bool UiHangDetector::CaptureHangStack() noexcept try {
   return false;
 }
 
-bool UiHangDetector::EmitHangEndpoint(
+void UiHangDetector::EmitHangEndpoint(
     bool startHang,
     std::chrono::nanoseconds timestamp,
-    std::chrono::nanoseconds duration,
-    uint64_t generation
+    std::chrono::nanoseconds duration
 ) noexcept {
   // Reuse the start stack and view on recovery. If no stack was captured at
   // detection, recovery gets one fresh attempt, still with the same hang ID.
   bool needsView = _hangFrameCount == 0 && CaptureHangStack();
-  if (needsView && generation != 0) {
+  if (needsView && _callback != nullptr &&
+      !_callbackDeliveryDisabled.load(std::memory_order_acquire)) {
     try {
       RumViewContext view;
       if (_pRumViewContextProvider->TrySnapshotCurrentView(view)) {
@@ -493,11 +459,8 @@ bool UiHangDetector::EmitHangEndpoint(
 
   // A hung UI thread may hold the RUM lock. Never let the blocking lookup or
   // sample publication get in the way of notifying the SDK of this endpoint.
-  const bool dispatched = DispatchCallback(
-      generation, startHang ? WINDOWS_UI_HANG_STARTED : WINDOWS_UI_HANG_ENDED
-  );
+  DispatchCallback(startHang ? WINDOWS_UI_HANG_STARTED : WINDOWS_UI_HANG_ENDED);
   AddHangSample(startHang, timestamp, duration, needsView);
-  return dispatched;
 }
 
 void UiHangDetector::AddHangSample(
@@ -583,7 +546,6 @@ bool UiHangDetector::PostProbeMessage() {
 
 // implement the watchdog loop to monitor the UI thread responsiveness
 void UiHangDetector::WatchdogLoop() {
-  uint64_t startedCallbackGeneration = 0;
   for (;;) {
     // detect if the watchdog thread should stop/detect a hang every
     // dd_win_prof::kWatchdogTickMs
@@ -624,7 +586,6 @@ void UiHangDetector::WatchdogLoop() {
         auto now = _runtime.GetHighPrecisionTimestamp();
         auto probingDuration = now - _postProbeTimestamp;
         if (probingDuration >= dd_win_prof::kHangThresholdMs) {
-          uint64_t detectionGeneration = 0;
           {
             // Commit the entire transition against the hook's acknowledgement.
             // Never post a message or suspend the UI thread while holding this lock.
@@ -633,24 +594,16 @@ void UiHangDetector::WatchdogLoop() {
               continue;  // already responsive: no hang, post again next tick
             }
             now = (std::max)(now, _runtime.GetHighPrecisionTimestamp());
-            // Take the generation as part of the commit. Taking it after this
-            // transition could give a new subscriber a hang it did not observe.
-            std::lock_guard callbackLock(_callbackMutex);
             _state = WatchdogState::Hang;
             _hangDetectionTimestamp = now;
             _currentHangId = ++_lastHangId;
             _pThreadInfo->SetCurrentHangId(_currentHangId);
-            if (_callback != nullptr) {
-              detectionGeneration = _callbackGeneration;
-            }
           }
 
           // we assume that the hang started AFTER the last non-hang check
           // --> it is overcounting at most of 1/2 tick
           _initialHangDuration = now - _lastNoHangTimestamp;
-          if (EmitHangEndpoint(true, now, _initialHangDuration, detectionGeneration)) {
-            startedCallbackGeneration = detectionGeneration;
-          }
+          EmitHangEndpoint(true, now, _initialHangDuration);
         } else {
           // no hang detected yet, but we are still probing the UI thread responsiveness
           _lastNoHangTimestamp = now;
@@ -668,9 +621,7 @@ void UiHangDetector::WatchdogLoop() {
           timestamp = _hangDetectionTimestamp + 1ns;
         }
         std::chrono::nanoseconds hangDuration = timestamp - _hangDetectionTimestamp;
-        EmitHangEndpoint(
-            false, timestamp, hangDuration, std::exchange(startedCallbackGeneration, 0)
-        );
+        EmitHangEndpoint(false, timestamp, hangDuration);
 
         // The hook already cleared the sampled marker at timestamp. Retire the
         // detector's copy only after emitting the matching recovery endpoint.

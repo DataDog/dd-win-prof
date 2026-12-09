@@ -6,7 +6,6 @@
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <functional>
 #include <thread>
 
@@ -66,9 +65,9 @@ class IUiHangDetector {
   virtual ~IUiHangDetector() = default;
 
   virtual bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noexcept = 0;
-  virtual bool RegisterCallback(WindowsUIHangCallback callback, void* userData) = 0;
-  // Close without waiting: Stop joins the watchdog after the sampler has stopped.
-  virtual void CloseCallbackAdmission() noexcept = 0;
+  // Disable new notifications without waiting. An invocation already picked up
+  // may complete; Stop joins the watchdog after the sampler has stopped.
+  virtual void DisableCallbackDelivery() noexcept = 0;
   virtual void Stop() noexcept = 0;
 };
 
@@ -91,13 +90,14 @@ class UiHangDetector : public IUiHangDetector {
       uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
-      IRumViewContextProvider* pRumViewContextProvider
+      IRumViewContextProvider* pRumViewContextProvider,
+      WindowsUIHangCallback callback,
+      void* userData
   );
   ~UiHangDetector() noexcept override;
 
   bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noexcept override;
-  bool RegisterCallback(WindowsUIHangCallback callback, void* userData) override;
-  void CloseCallbackAdmission() noexcept override;
+  void DisableCallbackDelivery() noexcept override;
   void Stop() noexcept override;
 
  private:
@@ -109,7 +109,9 @@ class UiHangDetector : public IUiHangDetector {
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
       IRumViewContextProvider* pRumViewContextProvider,
-      IUiHangDetectorRuntime& runtime
+      IUiHangDetectorRuntime& runtime,
+      WindowsUIHangCallback callback = nullptr,
+      void* userData = nullptr
   );
 
   // Passed to the message hook, which can still call it after Stop() removed the
@@ -123,11 +125,10 @@ class UiHangDetector : public IUiHangDetector {
   bool PostProbeMessage();
   bool CaptureHangStack() noexcept;
   void ClearHang();
-  bool EmitHangEndpoint(
+  void EmitHangEndpoint(
       bool startHang,
       std::chrono::nanoseconds timestamp,
-      std::chrono::nanoseconds duration,
-      uint64_t generation
+      std::chrono::nanoseconds duration
   ) noexcept;
   void AddHangSample(
       bool startHang,
@@ -135,7 +136,7 @@ class UiHangDetector : public IUiHangDetector {
       std::chrono::nanoseconds duration,
       bool needsView
   ) noexcept;
-  bool DispatchCallback(uint64_t generation, uint32_t event) noexcept;
+  void DispatchCallback(uint32_t event) noexcept;
 
  private:
   enum class WatchdogState : uint8_t {
@@ -161,6 +162,9 @@ class UiHangDetector : public IUiHangDetector {
   HWND _hWnd;
   UiHangProvider* _pHangProvider = nullptr;
   IRumViewContextProvider* _pRumViewContextProvider = nullptr;
+  const WindowsUIHangCallback _callback;
+  void* const _callbackUserData;
+  std::atomic<bool> _callbackDeliveryDisabled{false};
 
   std::shared_ptr<ThreadInfo> _pThreadInfo = nullptr;
   bool _isHookInstalled;
@@ -170,16 +174,6 @@ class UiHangDetector : public IUiHangDetector {
   // lets the watchdog exit on its next timeout if signaling the stop event fails
   std::atomic<bool> _stopRequested;
   bool _isStopped;
-
-  // Registration is serialized by Profiler. The watchdog uses only this gate,
-  // nested inside _instanceMutex when committing detection against the hook.
-  std::mutex _callbackMutex;
-  std::condition_variable _callbackDrained;
-  WindowsUIHangCallback _callback{nullptr};
-  void* _callbackUserData{nullptr};
-  uint64_t _callbackGeneration{0};
-  bool _callbackInFlight{false};
-  bool _callbackAdmissionClosed{false};
 
   // read/write by the watchdog thread and write by the hook
   std::atomic<bool> _isProcessed;

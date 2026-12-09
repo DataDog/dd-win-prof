@@ -19,7 +19,6 @@
 #include "ProfileExporter.h"
 #include "ProfileTestOutput.h"
 #include "Profiler.h"
-#include "ProfilingConstants.h"
 #include "SdkCallbackScope.h"
 #include "internal/dd-win-rum-private.h"
 #include "pch.h"
@@ -1028,28 +1027,11 @@ TEST_F(ProfilingDataCallbackTests, LifecycleCallsFailFromWatchdogWhileLockHeld) 
   config.uploadIntervalSeconds = 3600;
   ASSERT_TRUE(SetupProfiler(&config));
   ASSERT_TRUE(StartProfiler());
-  ASSERT_TRUE(MonitorWindowHangs(window));
   ASSERT_TRUE(RegisterWindowsUIHangCallback(ReentrantHangCallback, &context));
+  ASSERT_TRUE(MonitorWindowHangs(window));
 
-  // Retire the initial probe even if it committed a hang before registration.
-  // Leave the next probe queued to guarantee a post-registration detection.
-  const UINT probe = ::RegisterWindowMessageW(dd_win_prof::kHangProbeMessageName);
-  const auto deadline = ::GetTickCount64() + 10'000;
-  bool acknowledged = false;
-  MSG message{};
-  while (probe != 0 && !acknowledged) {
-    acknowledged = ::PeekMessageW(&message, window, probe, probe, PM_REMOVE) != FALSE;
-    const auto now = ::GetTickCount64();
-    if (acknowledged || now >= deadline ||
-        ::MsgWaitForMultipleObjectsEx(
-            0, nullptr, static_cast<DWORD>(deadline - now), QS_POSTMESSAGE, 0
-        ) != WAIT_OBJECT_0) {
-      break;
-    }
-  }
-  EXPECT_TRUE(acknowledged);
-
-  // Release the callback only once another thread holds the lifecycle lock.
+  // Leave the first probe queued and release the callback only once another
+  // thread holds the lifecycle lock.
   auto lifecycle = LockLifecycle();
   context.allowReentry.count_down();
   const auto status = done.wait_for(std::chrono::seconds(10));

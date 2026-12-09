@@ -27,7 +27,7 @@ Profiler::~Profiler() {
 }
 
 namespace {
-// Stop and unregister can drain SDK callbacks with the lifecycle lock held.
+// Stop can wait for either SDK callback with the lifecycle lock held.
 bool IsCalledFromSdkCallback(const char* api) noexcept {
   if (!SdkCallbackScope::IsActive()) {
     return false;

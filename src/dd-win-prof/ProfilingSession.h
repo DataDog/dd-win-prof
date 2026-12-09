@@ -52,7 +52,9 @@ class ISessionComponentFactory {
       uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
-      IRumViewContextProvider* pRumViewContextProvider
+      IRumViewContextProvider* pRumViewContextProvider,
+      WindowsUIHangCallback callback,
+      void* userData
   ) = 0;
 
  protected:
@@ -62,9 +64,10 @@ class ISessionComponentFactory {
 // The mutable resources of one profiling run: one session per successful Start, stopped
 // and destroyed by Stop, never reused.
 //
-// Owned by the session: the configuration and callback snapshots, the providers, the
-// exporter, the collector and its workers, the sampler loop and its thread, and the
-// optional UI hang detector with its hook and watchdog.
+// Owned by the session: the configuration and profile-data callback snapshot, the
+// pre-monitoring UI hang callback configuration, the providers, the exporter, the
+// collector and its workers, the sampler loop and its thread, and the optional UI
+// hang detector with its hook and watchdog.
 // Not owned (process state on Profiler, outliving every session): ThreadList and its
 // ThreadInfo objects, the RUM state, the UI probe message ID and the session ID
 // generation. UiHangDetector::_instance is the process-wide active detector; the
@@ -102,6 +105,7 @@ class ProfilingSession {
   bool Start();
   // At most one successful call per session.
   bool MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId);
+  // Editable only while running and before successful monitoring.
   bool RegisterWindowsUIHangCallback(WindowsUIHangCallback callback, void* userData);
   // Stops every component and runs the final export. Ignored if not running.
   void Stop(bool shutdownOngoing = false);
@@ -142,6 +146,8 @@ class ProfilingSession {
   ISessionComponentFactory& _factory;
   bool _hasStarted = false;
   bool _isRunning = false;
+  WindowsUIHangCallback _hangCallback = nullptr;
+  void* _hangCallbackUserData = nullptr;
 
   // declared in reverse TearDown order, so that implicit destruction matches it
   std::unique_ptr<CpuTimeProvider> _pCpuTimeProvider;

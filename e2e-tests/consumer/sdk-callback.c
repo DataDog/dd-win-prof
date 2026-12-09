@@ -68,8 +68,8 @@ typedef struct HangEvent {
   DWORD thread_id;
 } HangEvent;
 
-// Keep the recorder independent of user_data so a wrong context fails validation
-// instead of being dereferenced. Only the watchdog writes until unregister/stop.
+// Keep the recorder independent of user_data so a wrong pointer fails validation
+// instead of being dereferenced. Only the watchdog writes; read after stop.
 static struct {
   HangEvent events[2];
   HANDLE ready[2];
@@ -78,68 +78,46 @@ static struct {
 
 static void DD_WIN_PROF_CALL
 OnWindowHang(uint64_t hang_id, uint32_t event, void* user_data) {
-  if (hangs.count < 2) {
-    size_t index = hangs.count++;
+  size_t index = hangs.count++;
+  if (index < 2) {
     hangs.events[index] = (HangEvent){hang_id, event, user_data, GetCurrentThreadId()};
     SetEvent(hangs.ready[index]);
   }
 }
 
-// Removing a probe acknowledges it in the DLL's message hook. Don't remove other
-// messages; recovery may already have been acknowledged by the warm-up read.
-static int AcknowledgeProbe(HWND window, UINT probe, HANDLE recovered) {
-  const ULONGLONG deadline = GetTickCount64() + 10000;
-  DWORD count = recovered != NULL ? 1 : 0;
-  MSG message;
-  for (;;) {
-    if (PeekMessageW(&message, window, probe, probe, PM_REMOVE)) {
-      return 1;
-    }
-    ULONGLONG now = GetTickCount64();
-    if (now >= deadline) {
-      return 0;
-    }
-    DWORD status = MsgWaitForMultipleObjectsEx(
-        count, count ? &recovered : NULL, (DWORD)(deadline - now), QS_POSTMESSAGE, 0
-    );
-    if (count && status == WAIT_OBJECT_0) {
-      return 1;
-    }
-    if (status != WAIT_OBJECT_0 + count) {
-      return 0;
-    }
-  }
-}
-
-static int CheckHangCallback(HWND window, void* original_context) {
+static int TriggerHang(HWND window, void* user_data) {
   UINT probe = RegisterWindowMessageW(L"DD_HANG_PROBE_MSG");
   hangs.ready[0] = CreateEventW(NULL, TRUE, FALSE, NULL);
   hangs.ready[1] = CreateEventW(NULL, TRUE, FALSE, NULL);
   if (window == NULL || !probe || hangs.ready[0] == NULL || hangs.ready[1] == NULL ||
-      RegisterWindowsUIHangCallback(OnWindowHang, original_context) ||
-      RegisterWindowsUIHangCallback(NULL, NULL) || !MonitorWindowHangs(window) ||
-      !RegisterWindowsUIHangCallback(OnWindowHang, original_context)) {
+      !RegisterWindowsUIHangCallback(OnWindowHang, NULL) || MonitorWindowHangs(NULL) ||
+      !RegisterWindowsUIHangCallback(NULL, NULL) ||
+      !RegisterWindowsUIHangCallback(NULL, NULL) ||
+      RegisterWindowsUIHangCallback(NULL, user_data) ||
+      !RegisterWindowsUIHangCallback(OnWindowHang, user_data) ||
+      RegisterWindowsUIHangCallback(OnWindowHang, NULL) ||
+      !MonitorWindowHangs(window) ||
+      RegisterWindowsUIHangCallback(OnWindowHang, NULL) ||
+      RegisterWindowsUIHangCallback(NULL, NULL)) {
     return 0;
   }
 
-  // If the initial probe crossed the threshold before registration, acknowledge it
-  // so a fresh probe can trigger a subscribed hang. Then stop pumping for STARTED.
-  const int delivered = !RegisterWindowsUIHangCallback(OnWindowHang, NULL) &&
-                        AcknowledgeProbe(window, probe, NULL) &&
-                        WaitForSingleObject(hangs.ready[0], 10000) == WAIT_OBJECT_0 &&
-                        AcknowledgeProbe(window, probe, hangs.ready[1]) &&
-                        WaitForSingleObject(hangs.ready[1], 10000) == WAIT_OBJECT_0;
-  if (!RegisterWindowsUIHangCallback(NULL, NULL) || !delivered) {
-    return 0;
-  }
+  // Keep the first probe queued until STARTED. Removing it acknowledges the
+  // probe in the DLL's message hook and lets the watchdog deliver ENDED.
+  MSG message;
+  return WaitForSingleObject(hangs.ready[0], 10000) == WAIT_OBJECT_0 &&
+         PeekMessageW(&message, window, probe, probe, PM_REMOVE) &&
+         WaitForSingleObject(hangs.ready[1], 10000) == WAIT_OBJECT_0;
+}
 
+static int CheckHangEvents(void* user_data) {
   const HangEvent* start = &hangs.events[0];
   const HangEvent* end = &hangs.events[1];
   return hangs.count == 2 && start->event == WINDOWS_UI_HANG_STARTED &&
          end->event == WINDOWS_UI_HANG_ENDED && start->id != 0 &&
-         end->id == start->id && start->user_data == original_context &&
-         end->user_data == original_context &&
-         start->thread_id != GetCurrentThreadId() && end->thread_id == start->thread_id;
+         end->id == start->id && start->user_data == user_data &&
+         end->user_data == user_data && start->thread_id != GetCurrentThreadId() &&
+         end->thread_id == start->thread_id;
 }
 
 int main(void) {
@@ -150,6 +128,11 @@ int main(void) {
   config.noEnvVars = true;
   config.uploadIntervalSeconds = 3600;
 
+  if (RegisterWindowsUIHangCallback(OnWindowHang, &context) ||
+      RegisterWindowsUIHangCallback(NULL, NULL)) {
+    fprintf(stderr, "C UI hang callback changed before profiler start\n");
+    return 1;
+  }
   if (!SetupProfilingDataCallback(CaptureProfile, &context)) {
     fprintf(stderr, "Failed to register C callback\n");
     return 1;
@@ -162,7 +145,7 @@ int main(void) {
   HWND window = CreateWindowExW(
       0, L"STATIC", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL
   );
-  int hang_registration_ok = CheckHangCallback(window, &context);
+  int hang_registration_ok = TriggerHang(window, &context);
   StopProfiler();
   for (size_t i = 0; i < 2; ++i) {
     if (hangs.ready[i] != NULL) {
@@ -172,8 +155,9 @@ int main(void) {
   if (window != NULL) {
     DestroyWindow(window);
   }
-  hang_registration_ok =
-      hang_registration_ok && !RegisterWindowsUIHangCallback(NULL, NULL);
+  hang_registration_ok = hang_registration_ok && CheckHangEvents(&context) &&
+                         !RegisterWindowsUIHangCallback(NULL, NULL) &&
+                         !RegisterWindowsUIHangCallback(OnWindowHang, &context);
   if (!hang_registration_ok) {
     fprintf(stderr, "C UI hang callback validation failed\n");
   }
