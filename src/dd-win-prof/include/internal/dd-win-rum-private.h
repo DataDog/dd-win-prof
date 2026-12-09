@@ -86,7 +86,6 @@ typedef void(DD_WIN_PROF_CALL* WindowsUIHangCallback)(
 // Call after successful StartProfiler and before successful MonitorWindowHangs.
 // A non-null callback may use null user_data. To replace a callback, first unregister
 // it with (NULL, NULL), which succeeds even when no callback was registered.
-// (NULL, non-NULL) is rejected without changing the current callback or user_data.
 // Failed monitoring leaves registration editable. Once monitoring starts successfully,
 // both registration and unregistration fail, even if no callback was registered.
 // The profiler never owns user_data. It is safe to free after successful unregister
