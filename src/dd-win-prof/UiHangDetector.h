@@ -65,9 +65,7 @@ class IUiHangDetector {
   virtual ~IUiHangDetector() = default;
 
   virtual bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noexcept = 0;
-  // Disable new notifications without waiting. An invocation already picked up
-  // may complete; Stop joins the watchdog after the sampler has stopped.
-  virtual void DisableCallbackDelivery() noexcept = 0;
+  // Joins the watchdog after any endpoint it is processing finishes.
   virtual void Stop() noexcept = 0;
 };
 
@@ -97,7 +95,6 @@ class UiHangDetector : public IUiHangDetector {
   ~UiHangDetector() noexcept override;
 
   bool MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noexcept override;
-  void DisableCallbackDelivery() noexcept override;
   void Stop() noexcept override;
 
  private:
@@ -164,7 +161,6 @@ class UiHangDetector : public IUiHangDetector {
   IRumViewContextProvider* _pRumViewContextProvider = nullptr;
   const WindowsUIHangCallback _callback;
   void* const _callbackUserData;
-  std::atomic<bool> _callbackDeliveryDisabled{false};
 
   std::shared_ptr<ThreadInfo> _pThreadInfo = nullptr;
   bool _isHookInstalled;

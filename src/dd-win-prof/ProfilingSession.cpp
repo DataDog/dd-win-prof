@@ -262,9 +262,6 @@ void ProfilingSession::TearDown(Release release) {
   const bool isStop = (release == Release::Stop) || (release == Release::ShutdownStop);
   const bool shutdownOngoing = (release == Release::ShutdownStop);
 
-  if (_pUiHangDetector != nullptr) {
-    _pUiHangDetector->DisableCallbackDelivery();
-  }
   // no periodic export once the process is shutting down
   if (shutdownOngoing) {
     _pSamplesCollector->SignalShutdown();
@@ -272,7 +269,8 @@ void ProfilingSession::TearDown(Release release) {
 
   // Stop the sampler before the UI hang detector: an active hang must keep
   // suppressing wait samples until sampling ends, and detector teardown resets the
-  // UI thread's hang marker and wait timestamp.
+  // UI thread's hang marker and wait timestamp. Until the watchdog exits, any
+  // endpoint it processes still attempts both the callback and the sample.
   if (_pStackSamplerLoop != nullptr) {
     _pStackSamplerLoop->Stop();
     _pStackSamplerLoop.reset();

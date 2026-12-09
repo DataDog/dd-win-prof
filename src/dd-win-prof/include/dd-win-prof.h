@@ -86,7 +86,8 @@ DD_WIN_PROF_API bool StartProfiler();
 
 // Stops collection, waits for the current export and attempts a final export.
 // Does not wait for the upload interval. The final profile-data callback runs on
-// this thread. Any UI hang callback already picked up by the watchdog may finish.
+// this thread. The UI hang watchdog keeps delivering callbacks for endpoints it
+// processes until it stops.
 // Blocks until callbacks finish, not until SDK work they queued finishes. No overall
 // timeout is imposed. No-op if already stopped.
 // After return, no callbacks run until the next start; setup/registration may run

@@ -347,25 +347,14 @@ void UiHangDetector::Deactivate() noexcept {
   _pThreadInfo.reset();
 }
 
-void UiHangDetector::DisableCallbackDelivery() noexcept {
-  _callbackDeliveryDisabled.store(true, std::memory_order_release);
-}
-
 void UiHangDetector::DispatchCallback(uint32_t event) noexcept {
-  if (_callback == nullptr ||
-      _callbackDeliveryDisabled.load(std::memory_order_acquire)) {
+  if (_callback == nullptr) {
     return;
   }
 
   // The watchdog's own capture has resumed the UI already. Also drain any
   // ordinary capture of this thread and keep new ones out through delivery.
   ThreadInfo::HangCallbackScope captureExclusion(*_pThreadInfo);
-  // Stop may have begun while draining a capture. Once picked up here, the
-  // invocation may finish; the watchdog join protects the caller's user_data.
-  if (_callbackDeliveryDisabled.load(std::memory_order_acquire)) {
-    return;
-  }
-
   // Keep the guard active while handling and destroying SDK exceptions as well.
   SdkCallbackScope callbackScope;
   try {
@@ -378,7 +367,6 @@ void UiHangDetector::DispatchCallback(uint32_t event) noexcept {
 }
 
 void UiHangDetector::Stop() noexcept {
-  DisableCallbackDelivery();
   _isStopped = true;
   Deactivate();
 
@@ -444,8 +432,7 @@ void UiHangDetector::EmitHangEndpoint(
   // Reuse the start stack and view on recovery. If no stack was captured at
   // detection, recovery gets one fresh attempt, still with the same hang ID.
   bool needsView = _hangFrameCount == 0 && CaptureHangStack();
-  if (needsView && _callback != nullptr &&
-      !_callbackDeliveryDisabled.load(std::memory_order_acquire)) {
+  if (needsView && _callback != nullptr) {
     try {
       RumViewContext view;
       if (_pRumViewContextProvider->TrySnapshotCurrentView(view)) {
@@ -459,6 +446,8 @@ void UiHangDetector::EmitHangEndpoint(
 
   // A hung UI thread may hold the RUM lock. Never let the blocking lookup or
   // sample publication get in the way of notifying the SDK of this endpoint.
+  // Stop waits for this whole endpoint: if we publish a sample, we must have
+  // attempted its callback whenever one was registered.
   DispatchCallback(startHang ? WINDOWS_UI_HANG_STARTED : WINDOWS_UI_HANG_ENDED);
   AddHangSample(startHang, timestamp, duration, needsView);
 }

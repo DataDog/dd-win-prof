@@ -141,9 +141,12 @@ in order and with the same numeric ID as matching pprof samples. It attempts raw
 stack capture before notification and does not wait on blocking RUM enrichment
 before calling the SDK. It drains any ordinary stack capture of the monitored
 thread and skips new captures of that thread during delivery. Other threads can
-still be sampled. Stop disables new notifications before stopping the sampler and
-joins the watchdog, which lets any picked-up invocation finish before the SDK
-can free `user_data`. Stop does not send a synthetic ENDED event.
+still be sampled. Every endpoint sample has a matching callback attempt if one
+was registered, including during stop. The watchdog may also notify the SDK when
+no sample can be captured or published. Stop keeps the watchdog running until
+the sampler stops, then signals and joins it so any endpoint being processed
+finishes before the SDK can free `user_data`. Stop does not send a synthetic
+ENDED event.
 
 ### Sample Data Structure
 

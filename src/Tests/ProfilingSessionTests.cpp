@@ -176,9 +176,6 @@ class FakeDetector final : public IUiHangDetector {
     _events.push_back("detector.MonitorWindowHangs");
     return std::exchange(_monitorFault, Fault::None) == Fault::None;
   }
-  void DisableCallbackDelivery() noexcept override {
-    _events.push_back("detector.DisableCallbackDelivery");
-  }
   void Stop() noexcept override { _events.push_back("detector.Stop"); }
 
  private:
@@ -847,7 +844,6 @@ TEST_F(ProfilingSessionTests, StopReleasesInReverseOrderAfterFinalExport) {
   session->Stop();
   EXPECT_FALSE(session->IsRunning());
   const Events stopped = {
-      "detector.DisableCallbackDelivery",
       "sampler.Stop",
       "~sampler",
       "detector.Stop",
@@ -874,7 +870,7 @@ TEST_F(ProfilingSessionTests, ShutdownStopSignalsCollectorFirst) {
   EXPECT_EQ(
       _factory.events,
       Join(
-          {{"detector.DisableCallbackDelivery", "collector.SignalShutdown"},
+          {{"collector.SignalShutdown"},
            kReleasedSampler,
            {"detector.Stop",
             "~detector",
@@ -896,8 +892,7 @@ TEST_F(ProfilingSessionTests, DestructionWithoutStopDiscardsSamples) {
   EXPECT_EQ(
       _factory.events,
       Join(
-          {{"detector.DisableCallbackDelivery"},
-           kReleasedSampler,
+          {kReleasedSampler,
            {"detector.Stop", "~detector"},
            kDiscardedCollectorAndExporter}
       )
