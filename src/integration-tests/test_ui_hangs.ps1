@@ -13,7 +13,7 @@
 #      ui-hang-time durations, zero CPU/wall/wait values on hang records,
 #      and no ordinary wait sample overlaps a detected hang
 #   5. Invalid start/monitor/stop combinations are rejected with warnings
-#   6. Each lifecycle session's pair carries its own RUM view
+#   6. Each lifecycle run exports its own completed RUM session record
 # If UIApp does not exit in time, a full dump and, when cdb is installed, the
 # stacks of all its threads are saved in the case folder before it is killed.
 #
@@ -85,7 +85,6 @@ function Invoke-Validator(
     [string]$pprofDir,
     [string]$kind,
     [int]$expectedCycles,
-    [string[]]$expectedViews,
     [int]$durationMs,
     [bool]$requireMiddle
 ) {
@@ -101,9 +100,6 @@ function Invoke-Validator(
         "--walltime-threads-threshold", "$WalltimeThreadsThreshold"
     )
     if ($requireMiddle) { $validatorArgs += "--require-middle" }
-    foreach ($view in $expectedViews) {
-        $validatorArgs += @("--expected-view", $view)
-    }
     $output = & {
         $ErrorActionPreference = 'Continue'
         $global:LASTEXITCODE = 1
@@ -176,17 +172,16 @@ public static extern bool MiniDumpWriteDump(
 }
 
 $cases = @(
-    [pscustomobject]@{ Name = "sleep";     Kind = "sleep"; Cycles = $Cycles; Sessions = 1; Lifecycle = $false; Views = @() },
-    [pscustomobject]@{ Name = "wait";      Kind = "wait";  Cycles = $Cycles; Sessions = 1; Lifecycle = $false; Views = @() },
-    [pscustomobject]@{ Name = "cpu";       Kind = "cpu";   Cycles = $Cycles; Sessions = 1; Lifecycle = $false; Views = @() },
-    [pscustomobject]@{ Name = "multi-profile"; Kind = "sleep"; Cycles = 1; Sessions = 1; Lifecycle = $false; Views = @(); DurationMs = 3500; UploadPeriod = 1 },
+    [pscustomobject]@{ Name = "sleep";     Kind = "sleep"; Cycles = $Cycles; Sessions = 1; Lifecycle = $false },
+    [pscustomobject]@{ Name = "wait";      Kind = "wait";  Cycles = $Cycles; Sessions = 1; Lifecycle = $false },
+    [pscustomobject]@{ Name = "cpu";       Kind = "cpu";   Cycles = $Cycles; Sessions = 1; Lifecycle = $false },
+    [pscustomobject]@{ Name = "multi-profile"; Kind = "sleep"; Cycles = 1; Sessions = 1; Lifecycle = $false; DurationMs = 3500; UploadPeriod = 1 },
     [pscustomobject]@{
         Name = "lifecycle"
         Kind = "sleep"
         Cycles = 1
         Sessions = 2
         Lifecycle = $true
-        Views = @("ProfilerSession1", "ProfilerSession2")
     }
 )
 
@@ -196,7 +191,6 @@ foreach ($case in $cases) {
     $caseCycles = $case.Cycles
     $sessions = $case.Sessions
     $expectedCycles = $caseCycles * $sessions
-    $expectedViews = $case.Views
     $durationMs = if ($case.DurationMs) { $case.DurationMs } else { $HangDurationMs }
 
     Write-Host "=== UIApp hang: $caseName ===" -ForegroundColor Cyan
@@ -295,8 +289,24 @@ foreach ($case in $cases) {
     Assert ($pprofFiles.Count -ge $sessions) "[$caseName] Each session wrote a .pprof file ($($pprofFiles.Count) found)"
 
     if ($pprofFiles.Count -gt 0) {
-        $validatorExit = Invoke-Validator $pprofDir $kind $expectedCycles $expectedViews $durationMs ([bool]$case.UploadPeriod)
+        $validatorExit = Invoke-Validator $pprofDir $kind $expectedCycles $durationMs ([bool]$case.UploadPeriod)
         Assert ($validatorExit -eq 0) "[$caseName] validate_ui_hangs.py passed (exit $validatorExit)"
+    }
+    if ($case.Lifecycle) {
+        $profiles = @($pprofFiles | Sort-Object Name)
+        Assert ($profiles.Count -eq 2) "[$caseName] One profile per lifecycle run"
+        $companions = @(Get-ChildItem -Path $pprofDir -Filter "*.rum-views.json")
+        Assert ($companions.Count -eq 2) "[$caseName] Both runs wrote session metadata"
+        $expectedSessionIds = @("00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003")
+        for ($i = 0; $i -lt [Math]::Min($profiles.Count, $expectedSessionIds.Count); ++$i) {
+            $companion = $profiles[$i].FullName -replace '\.zstd\.pprof$', '.rum-views.json'
+            $metadata = Get-Content -LiteralPath $companion -Raw | ConvertFrom-Json
+            Assert ($metadata.views -is [array] -and $metadata.sessions -is [array]) "[$caseName] Run $($i + 1) has both metadata arrays"
+            Assert ($metadata.views.Count -eq 0 -and $metadata.sessions.Count -eq 1 `
+                -and $metadata.sessions[0].sessionId -eq $expectedSessionIds[$i] `
+                -and $metadata.sessions[0].startClocks.timeStamp -gt 0 `
+                -and $metadata.sessions[0].duration -gt 0) "[$caseName] Run $($i + 1) wrote only its completed RUM session"
+        }
     }
 }
 
