@@ -40,6 +40,9 @@ class UiHangSerializationTests(unittest.TestCase):
             ("", ""),
         )
         labels = [entry["labels"] for entry in extract_labels(profile)]
+        for entry in labels:
+            self.assertNotIn("rum.view_id", entry)
+            self.assertNotIn("trace endpoint", entry)
         identities = {(entry["process_id"], entry["thread id"]) for entry in labels}
         self.assertEqual(len(identities), 1)
         self.assertTrue(
@@ -54,19 +57,15 @@ class UiHangSerializationTests(unittest.TestCase):
         self.assertEqual(list(sample.value), values)
         self.assertEqual(labels.get("UIHang"), phase)
         timestamp = 1_700_000_000_000_000_000 + cycle
-        view = "ordinary-view"
         if phase is not None:
             self.assertIs(type(labels["hang id"]), int)
             self.assertEqual(labels["hang id"], ID_BASE + cycle)
             timestamp += 100_000_000
             if phase == "false":
                 timestamp += 1_410_000_000 * cycle
-            view = "detected-view"
         else:
             self.assertNotIn("hang id", labels)
         self.assertEqual(labels["end_timestamp_ns"], timestamp)
-        self.assertEqual(labels["rum.view_id"], view)
-        self.assertEqual(labels["trace endpoint"], view)
 
     def check_cycles(self, mode):
         for cycle in (1, 2):
@@ -132,8 +131,6 @@ class UiHangSerializationTests(unittest.TestCase):
                             total += sample.value[4]
                             if "UIHang" not in labels:
                                 self.assertEqual(labels["end_timestamp_ns"], 1_700_000_000_105_000_000 + i)
-                                self.assertEqual(labels["rum.view_id"], "ordinary-view")
-                                self.assertEqual(labels["trace endpoint"], "ordinary-view")
                                 ordinary.append(list(sample.value))
                                 continue
                             phase = labels["UIHang"]
@@ -154,6 +151,8 @@ class UiHangSerializationTests(unittest.TestCase):
         kinds = {101: [], 102: [], 103: []}
         for sample, entry in zip(profile.sample, extract_labels(profile)):
             labels = entry["labels"]
+            self.assertNotIn("rum.view_id", labels)
+            self.assertNotIn("trace endpoint", labels)
             tid = labels["thread id"]
             if tid == 103:
                 self.assertNotIn("hang id", labels)

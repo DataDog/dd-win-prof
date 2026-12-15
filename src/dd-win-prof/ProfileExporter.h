@@ -94,18 +94,14 @@ class ProfileExporter : public IProfileExporter {
     std::string applicationId;
     std::string recordsJson;
     std::vector<std::string> sessionIds;
-    std::vector<std::string> viewIds;
   };
 
   static std::string SerializeRumRecordsToJson(
-      const std::vector<RumViewRecord>& viewRecords,
       const std::vector<RumSessionRecord>& sessionRecords
   );
   static void EscapeJsonString(std::ostream& out, const std::string& s);
   static tags BuildRumTags(
-      const std::string& applicationId,
-      const std::vector<std::string>& sessionIds,
-      const std::vector<std::string>& viewIds = {}
+      const std::string& applicationId, const std::vector<std::string>& sessionIds
   );
 
   void SetDebugPprofFileWritingEnabled(bool v) { _debugPprofFileWritingEnabled = v; }
@@ -142,7 +138,6 @@ class ProfileExporter : public IProfileExporter {
   std::optional<ddc_profile_id> InternLocation(uint64_t address);
   std::optional<ddc_profile_id> CreateLabelSet(
       const std::shared_ptr<ThreadInfo>& thread,
-      const RumViewContext& view,
       UiHangSampleKind uiHangKind,
       uint64_t hangId
   );
@@ -178,8 +173,6 @@ class ProfileExporter : public IProfileExporter {
     ddc_profile_label uiHangFalseLabel{};
     ddc_profile_id threadKey = 0;
     ddc_profile_id nameKey = 0;
-    ddc_profile_id viewKey = 0;
-    ddc_profile_id endpointKey = 0;
     ddc_profile_id hangIdKey = 0;
   };
 
@@ -189,6 +182,5 @@ class ProfileExporter : public IProfileExporter {
   uint64_t _samplesSinceExport = 0;
   unsigned _resetsSinceStringClear = 0;
   std::chrono::system_clock::time_point _profileStartTime;
-  std::vector<RumViewRecord> _viewRecordsBuffer;
   std::vector<RumSessionRecord> _sessionRecordsBuffer;
 };

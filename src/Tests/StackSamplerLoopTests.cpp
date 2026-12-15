@@ -235,21 +235,7 @@ TEST_F(StackSamplerLoopTests, NewLoopSamplesAfterPreviousLoopIsDestroyed) {
 TEST_F(
     StackSamplerLoopTests, RecoveryBetweenTimestampAndHangSnapshotPreservesWaitBaseline
 ) {
-  struct View final : IRumViewContextProvider, IViewVitalsAccumulator {
-    bool GetCurrentViewContext(RumViewContext& view) const override {
-      view = {"view", "view"};
-      return true;
-    }
-    bool AccumulateViewVitals(ViewVitalKind kind, int64_t value) override {
-      EXPECT_EQ(kind, ViewVitalKind::WaitTime);
-      waits.push_back(value);
-      return true;
-    }
-    std::vector<int64_t> waits;
-  } view;
-  StackSamplerLoop loop(
-      &_configuration, &_threadList, nullptr, &_wallTimeProvider, &view, &view
-  );
+  StackSamplerLoop loop(&_configuration, &_threadList, nullptr, &_wallTimeProvider);
   auto thread = _threadList.GetThread(_sampledThreadId);
   ASSERT_NE(thread, nullptr);
   // Avoid capturing the worker's Windows startup stack before it reaches its wait.
@@ -271,7 +257,6 @@ TEST_F(
   auto offset = _wallTimeProvider.GetValueOffsets()[1];
   EXPECT_EQ(samples[0].GetValues()[offset], 0);
   EXPECT_EQ(samples[1].GetValues()[offset], 5);
-  EXPECT_EQ(view.waits, (std::vector<int64_t>{0, 5}));
 }
 
 TEST_F(StackSamplerLoopTests, StartAfterStopIsIgnored) {

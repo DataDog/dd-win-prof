@@ -3,7 +3,6 @@
 // (https://www.datadoghq.com/). Copyright 2025 Datadog, Inc.
 
 #pragma once
-#include "RumContext.h"
 #include "SampleValueType.h"
 #include "ThreadInfo.h"
 #include "pch.h"
@@ -43,9 +42,6 @@ class Sample {
   inline std::span<const int64_t> GetValues() { return _values; }
   inline std::shared_ptr<ThreadInfo> GetThreadInfo() { return _threadInfo; }
 
-  void SetRumViewContext(RumViewContext&& ctx) { _rumViewContext = std::move(ctx); }
-  const RumViewContext& GetRumViewContext() const { return _rumViewContext; }
-
   uint64_t GetHangId() const { return _hangId; }
   void SetHangId(uint64_t id) { _hangId = id; }
 
@@ -57,7 +53,6 @@ class Sample {
   std::vector<uint64_t> _callstack;
   std::vector<int64_t> _values;
   std::shared_ptr<ThreadInfo> _threadInfo;
-  RumViewContext _rumViewContext;
   uint64_t _hangId{0};
   UiHangSampleKind _uiHangSampleKind{UiHangSampleKind::None};
 };

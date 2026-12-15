@@ -16,11 +16,9 @@
 class CpuTimeProvider;
 class IProfileExporter;
 class IRumRecordProvider;
-class IRumViewContextProvider;
 class ISamplesCollector;
 class IStackSamplerLoop;
 class IUiHangDetector;
-class IViewVitalsAccumulator;
 class ThreadList;
 class UiHangProvider;
 class WallTimeProvider;
@@ -44,15 +42,10 @@ class ISessionComponentFactory {
       Configuration* pConfiguration,
       ThreadList* pThreadList,
       CpuTimeProvider* pCpuTimeProvider,
-      WallTimeProvider* pWallTimeProvider,
-      IRumViewContextProvider* pRumViewContextProvider,
-      IViewVitalsAccumulator* pViewVitalsAccumulator
+      WallTimeProvider* pWallTimeProvider
   ) = 0;
   virtual std::unique_ptr<IUiHangDetector> CreateUiHangDetector(
-      uint64_t sessionId,
-      UINT hangProbeMessageId,
-      UiHangProvider* pHangProvider,
-      IRumViewContextProvider* pRumViewContextProvider
+      uint64_t sessionId, UINT hangProbeMessageId, UiHangProvider* pHangProvider
   ) = 0;
 
  protected:
@@ -82,9 +75,7 @@ class ProfilingSession {
   // Process state used by the session; it must outlive the session.
   struct ProcessServices {
     ThreadList* threadList = nullptr;
-    IRumViewContextProvider* rumViewContextProvider = nullptr;
     IRumRecordProvider* rumRecordProvider = nullptr;
-    IViewVitalsAccumulator* viewVitalsAccumulator = nullptr;
   };
 
   ProfilingSession(

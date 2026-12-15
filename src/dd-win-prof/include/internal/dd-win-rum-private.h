@@ -49,11 +49,6 @@ typedef struct _RumSessionContext {
   const char* session_id;      // UUID string, changes on session rotation
 } RumSessionContext;
 
-typedef struct _RumViewValues {
-  const char* view_id;    // UUID string; NULL or "" to clear current view
-  const char* view_name;  // human-readable name, e.g. "HomePage"
-} RumViewValues;
-
 // Register while stopped: waits for an in-progress start or stop, and fails while the
 // profiler runs or from the profiling callback. A non-null callback may use
 // a null context. (NULL, NULL) unregisters and restores HTTP delivery; (NULL, non-NULL)
@@ -61,7 +56,7 @@ typedef struct _RumViewValues {
 // Registration survives setup and stop/start. Failure preserves the previous callback.
 // Register before setup to omit HTTP credentials in noEnvVars mode; StartProfiler()
 // rejects such a setup if the callback is unregistered before it starts.
-// Callback mode discards RUM records; per-sample labels remain in pprof.
+// Callback mode discards RUM session records.
 // The profiler never owns user_data. Safe teardown is StopProfiler(), unregister, then
 // destroy user_data. Retaining callers must copy pprof_bytes before returning.
 DD_WIN_PROF_API bool DD_WIN_PROF_CALL
@@ -72,16 +67,10 @@ SetupProfilingDataCallback(ProfilingDataCallback callback, void* user_data);
 // as a profile-level tag; subsequent calls with a different value return false.
 // session_id: updated on every call. Session transitions are tracked with
 // timestamps.
-// Pass NULL to end the current session: completes any pending session
-// and view records, then returns true.
+// Pass NULL to complete the current session record and clear the session.
 // Returns false if application_id or session_id is missing/empty,
 // or a different application_id is rejected.
 DD_WIN_PROF_API bool SetRumSession(const RumSessionContext* pContext);
-
-// Set volatile RUM view context with explicit view_id. Safe to call from any thread.
-// Pass NULL/empty view_id to clear the current view (signals "between views").
-// Returns false if no session is active.
-DD_WIN_PROF_API bool SetRumView(const RumViewValues* pContext);
 
 #ifdef __cplusplus
 }
