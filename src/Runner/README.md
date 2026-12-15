@@ -50,9 +50,11 @@ Runner.exe --scenario <1-5> --iterations <num> [options]
 | `--rum-app-id <uuid>` | RUM application ID (required for scenario 5) |
 | `--rum-session-id <uuid>` | RUM session ID (required for scenario 5) |
 
-Scenario 5 walks through three views across two sessions: views 1-2 use the session ID passed via `--rum-session-id` (S1), then a session rotation occurs and view 3 uses a hardcoded second session ID (S2: `99999999-2222-3333-4444-555555555555`).
+Scenario 5 runs three CPU workloads under `--rum-session-id` (S1), rotates to a
+second session (S2: `99999999-2222-3333-4444-555555555555`), runs another workload,
+then ends S2. The CPU workload stacks remain distinct; samples have no view labels.
 
-When `--pprofdir` is set, scenario 5 also produces `.rum-views.json` files alongside the Zstd-compressed `.zstd.pprof` files. Match the files by their shared stem (UTC timestamp, millisecond and collision index). Each JSON file contains a `{"views":[...],"sessions":[...]}` object with view and session timeline records.
+When `--pprofdir` is set, scenario 5 also produces `.rum-views.json` files alongside the Zstd-compressed `.zstd.pprof` files. Match files by their shared stem (UTC timestamp, millisecond and collision index). Each companion contains completed session records in `{"views":[],"sessions":[...]}`. The filename and empty `views` array are retained for compatibility.
 
 ### Additional Options
 

@@ -86,7 +86,8 @@ function Invoke-Validator(
     [string]$kind,
     [int]$expectedCycles,
     [int]$durationMs,
-    [bool]$requireMiddle
+    [bool]$requireMiddle,
+    [bool]$lifecycle
 ) {
     $scriptPath = Join-Path $scriptDir "validate_ui_hangs.py"
     $validatorArgs = @(
@@ -100,6 +101,7 @@ function Invoke-Validator(
         "--walltime-threads-threshold", "$WalltimeThreadsThreshold"
     )
     if ($requireMiddle) { $validatorArgs += "--require-middle" }
+    if ($lifecycle) { $validatorArgs += "--lifecycle" }
     $output = & {
         $ErrorActionPreference = 'Continue'
         $global:LASTEXITCODE = 1
@@ -245,6 +247,10 @@ foreach ($case in $cases) {
     # warmup/recovery time, followed by profiler shutdown/export.
     $processTimeoutMs =
         ($sessions * (($caseCycles * ($durationMs + 1000)) + 1000)) + 30000
+    if ($case.Lifecycle) {
+        # Only Stop should export in this case, even if the parent exports every second.
+        $psi.EnvironmentVariables["DD_PROFILING_UPLOAD_PERIOD"] = [string]([Math]::Ceiling($processTimeoutMs / 1000) + 1)
+    }
     $proc = [System.Diagnostics.Process]::Start($psi)
     $exited = $proc.WaitForExit($processTimeoutMs)
     if (-not $exited) {
@@ -289,7 +295,7 @@ foreach ($case in $cases) {
     Assert ($pprofFiles.Count -ge $sessions) "[$caseName] Each session wrote a .pprof file ($($pprofFiles.Count) found)"
 
     if ($pprofFiles.Count -gt 0) {
-        $validatorExit = Invoke-Validator $pprofDir $kind $expectedCycles $durationMs ([bool]$case.UploadPeriod)
+        $validatorExit = Invoke-Validator $pprofDir $kind $expectedCycles $durationMs ([bool]$case.UploadPeriod) $case.Lifecycle
         Assert ($validatorExit -eq 0) "[$caseName] validate_ui_hangs.py passed (exit $validatorExit)"
     }
     if ($case.Lifecycle) {

@@ -24,6 +24,17 @@ class ValidateUiHangsTest(unittest.TestCase):
     def test_production_schema_accepts_five_columns(self):
         self.assertEqual(_build_samples(self.profile())[0].values["ui-hang-time"], 0)
 
+    def test_obsolete_label_rejected_even_on_ordinary_samples(self):
+        for key in ("rum.view_id", "trace endpoint"):
+            with self.subTest(key=key):
+                profile = self.profile()
+                profile.sample[0].label.append(
+                    SimpleNamespace(key=len(profile.string_table), str=0, num=0)
+                )
+                profile.string_table.append(key)
+                with self.assertRaisesRegex(ValidationError, "obsolete view label"):
+                    _build_samples(profile)
+
     def test_legacy_schema_rejected(self):
         profile = self.profile()
         profile.sample_type.pop()
@@ -46,7 +57,7 @@ class ValidateUiHangsTest(unittest.TestCase):
         sample = Sample(dict(zip((name for name, _ in EXPECTED_TYPES), values)), labels, "Sleep")
         with patch("validate_ui_hangs._load_all_samples", return_value=([sample], ["fixture.pprof"])):
             with self.assertRaisesRegex(ValidationError, message):
-                validate("unused", "sleep", 1, 1500, 5, 64, [])
+                validate("unused", "sleep", 1, 1500, 5, 64)
 
     def test_ordinary_hang_value_rejected(self):
         self.reject([0, 0, 10, 10, 1], {}, "ordinary sample has hang duration")
@@ -83,7 +94,30 @@ class ValidateUiHangsTest(unittest.TestCase):
 
     def run_episodes(self, samples, cycles=1, middle=False):
         with patch("validate_ui_hangs._load_all_samples", return_value=(samples, ["1", "2", "3"])):
-            validate("unused", "sleep", cycles, 432, 5, 64, [], require_middle=middle)
+            validate("unused", "sleep", cycles, 432, 5, 64, require_middle=middle)
+
+    def lifecycle(self, second_id=8, second_source="2", first_recovery="1"):
+        first = self.episode()
+        second = self.episode(hang_id=second_id)
+        for sample in first:
+            sample.source = "1"
+        first[-1].source = first_recovery
+        for sample in second:
+            sample.source = second_source
+            sample.labels["end_timestamp_ns"] += 1_000_000_000
+        with patch("validate_ui_hangs._load_all_samples", return_value=(first + second, ["1", "2"])):
+            validate("unused", "sleep", 2, 432, 5, 64, lifecycle=True)
+
+    def test_lifecycle_requires_one_complete_pair_per_run(self):
+        self.lifecycle()
+        with self.assertRaisesRegex(ValidationError, "one complete hang pair"):
+            self.lifecycle(second_source="1")
+        with self.assertRaisesRegex(ValidationError, "one complete hang pair"):
+            self.lifecycle(first_recovery="2")
+
+    def test_lifecycle_rejects_decreasing_ids(self):
+        with self.assertRaisesRegex(ValidationError, "must increase"):
+            self.lifecycle(second_id=6)
 
     def test_overlapping_pairs_across_profiles(self):
         self.run_episodes(self.episode() + self.episode(2, 8), 2, middle=True)

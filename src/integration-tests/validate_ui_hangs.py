@@ -8,12 +8,12 @@ For a directory of .pprof files captured from a single hang kind
 (sleep | wait | cpu), this checks that:
 
   * UIHang=true / UIHang=false samples pair by numeric (thread id, hang id);
-  * each recovered stack and view match detection, including the blocking frame;
+  * each recovered stack matches detection, including the blocking frame;
+  * no sample carries obsolete view labels;
   * hang samples carry ui-hang-time > 0 and zero CPU/wall/wait values;
   * ordinary samples carry zero ui-hang-time;
   * detected precedes recovered in time;
-  * when expected views are provided, each requested profiling session has one
-    complete hang pair carrying its distinct RUM view;
+  * in lifecycle mode, each run has a complete pair and hang IDs increase;
   * no ordinary wait sample (no UIHang label, wait-time > 0) overlaps the
     interior of a detected hang interval -- i.e. the profiler suppresses
     ordinary wait accounting while a hang is in progress;
@@ -111,6 +111,8 @@ def _build_samples(profile, source=None):
             key = strings[label.key] if label.key < len(strings) else None
             if key is None:
                 continue
+            if key in ("rum.view_id", "trace endpoint"):
+                raise ValidationError(f"obsolete view label {key} in {source}")
             if key == "hang id" and key in labels:
                 raise ValidationError("duplicate hang id label")
             if label.str:
@@ -189,9 +191,6 @@ def pair_events(events, allow_final_start=False):
         start, end = group
         if not start.frames or start.frames != end.frames:
             raise ValidationError(f"recovered stack differs from detected stack for {key}")
-        for label in ("rum.view_id", "trace endpoint"):
-            if start.label(label) != end.label(label):
-                raise ValidationError(f"recovered {label} differs from detection for {key}")
         pairs.append((start, end))
     return pairs, active
 
@@ -212,9 +211,9 @@ def validate(
     duration_ms,
     sampling_ms,
     walltime_threads_threshold,
-    expected_views,
     report_json=None,
     require_middle=False,
+    lifecycle=False,
 ):
     all_samples, files = _load_all_samples(pprof_dir)
 
@@ -295,38 +294,18 @@ def validate(
             f"expected at most one startup-jank pair"
         )
 
-    if expected_views:
-        observed_views = []
-        observed_view_ids = []
-        for detected, recovered in matching:
-            detected_view = detected.label("trace endpoint")
-            recovered_view = recovered.label("trace endpoint")
-            detected_view_id = detected.label("rum.view_id")
-            recovered_view_id = recovered.label("rum.view_id")
-
-            if not detected_view_id or detected_view_id != recovered_view_id:
-                raise ValidationError(
-                    "hang pair does not have one consistent RUM view_id: "
-                    f"{_describe(detected)} | {_describe(recovered)}"
-                )
-            if not detected_view or detected_view != recovered_view:
-                raise ValidationError(
-                    "hang pair does not have one consistent trace endpoint: "
-                    f"{_describe(detected)} | {_describe(recovered)}"
-                )
-
-            observed_views.append(detected_view)
-            observed_view_ids.append(detected_view_id)
-
-        if observed_views != expected_views:
-            raise ValidationError(
-                f"expected hang views {expected_views}, found {observed_views}"
-            )
-        if len(set(observed_view_ids)) != len(expected_views):
-            raise ValidationError(
-                "expected a distinct rum.view_id for each profiling session, "
-                f"found {observed_view_ids}"
-            )
+    if lifecycle:
+        # UIApp completes one session per final export. The caller checks the
+        # session ID in each same-stem companion in this same filename order.
+        if len(files) != len(matching):
+            raise ValidationError("expected one profile per lifecycle run")
+        previous_id = 0
+        for path, (detected, recovered) in zip(files, matching):
+            if detected.source != path or recovered.source != path:
+                raise ValidationError(f"expected one complete hang pair in {path}")
+            if detected.labels["hang id"] <= previous_id:
+                raise ValidationError("hang IDs must increase across lifecycle runs")
+            previous_id = detected.labels["hang id"]
 
     pair_evidence = []
     for detected, recovered in matching:
@@ -473,18 +452,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pprof-dir", required=True)
     parser.add_argument("--require-middle", action="store_true")
+    parser.add_argument("--lifecycle", action="store_true")
     parser.add_argument("--report-json", help="Retain decoded samples and per-pair isolation/CPU/wall evidence")
     parser.add_argument("--kind", required=True, choices=("sleep", "wait", "cpu"))
     parser.add_argument("--cycles", required=True, type=int)
     parser.add_argument("--duration-ms", required=True, type=int)
     parser.add_argument("--sampling-ms", required=True, type=int)
     parser.add_argument("--walltime-threads-threshold", required=True, type=int)
-    parser.add_argument(
-        "--expected-view",
-        action="append",
-        default=[],
-        help="Expected trace endpoint for one hang pair; repeat in session order",
-    )
     args = parser.parse_args()
 
     try:
@@ -495,9 +469,9 @@ def main():
             args.duration_ms,
             args.sampling_ms,
             args.walltime_threads_threshold,
-            args.expected_view,
             args.report_json,
             args.require_middle,
+            args.lifecycle,
         )
     except ValidationError as err:
         print(f"FAILED: {err}", file=sys.stderr)

@@ -40,7 +40,13 @@ pip install -r requirements.txt
 
 ### Local test (no API key required)
 
-Validates local output only: pprof files, RUM labels, view/session JSON records.
+Decodes every local profile and rejects `rum.view_id` and `trace endpoint` on
+any sample. Each iteration completes S1 and S2 once. Companions retain the
+`.rum-views.json` filename and an empty `views` array. Example with one completion:
+
+```json
+{"views":[],"sessions":[{"startClocks":{"timeStamp":1773058870000},"duration":1234,"sessionId":"11111111-2222-3333-4444-555555555555"}]}
+```
 Uses a dummy URL so no network access or API key is needed. **This is what CI runs.**
 
 ```powershell
@@ -60,7 +66,7 @@ Exercises the UI hang detector via **UIApp** in headless automation mode. For
 each hang kind (Sleep, Wait, CPU) it launches `UIApp.exe`, waits for it to
 finish, and validates the pprof with `validate_ui_hangs.py`: `UIHang=true/false`
 pairs match by numeric `(thread id, hang id)` on `UIApp_Main`. Recovery reuses
-the detected stack (including the expected blocking frame) and RUM view. No
+the detected stack (including the expected blocking frame). No
 ordinary wait sample overlaps a detected hang. Hang endpoints carry only
 `ui-hang-time` / `nanoseconds`, with zero CPU/wall/wait values; ordinary samples
 carry zero hang duration. Detection and recovery contribute disjoint durations,
@@ -71,8 +77,10 @@ file must have labeled ordinary samples and no endpoint for that hang.
 A dedicated lifecycle case also
 runs two start/monitor/stop sessions in the same process and verifies that stop
 without start, monitor outside a running session, and repeated start are
-rejected. Each session uses a distinct synthetic RUM view, and the validator
-requires one complete hang pair under each view. **This is what CI runs.**
+rejected. With `--lifecycle`, each profile must contain one complete pair,
+and hang IDs must increase across runs. The script matches each profile to
+its companion by shared stem and verifies the completed RUM session ID.
+**This is what CI runs.**
 
 ```powershell
 pwsh .\test_ui_hangs.ps1 -Config Debug -KeepArtifacts
@@ -158,9 +166,9 @@ Validates everything in the local test **plus** that the profile was successfull
 
 | Script | Scenario | What it validates |
 |--------|----------|-------------------|
-| `test_rum_scenario.ps1` | Runner scenario 5 (local) | Log messages; pprof samples carry expected `rum.view_id` / `trace endpoint` labels; samples without RUM labels exist during "no active view" gaps; `.rum-views.json` files contain view and session records with valid timestamps and durations |
+| `test_rum_scenario.ps1` | Runner scenario 5 (local) | Log messages, pprof samples without view labels, and `.rum-views.json` companions with completed session records and valid timestamps and durations |
 | `test_rum_scenario_send.ps1` | Runner scenario 5 (with send) | Everything above **plus** successful profile upload to the backend (HTTP 200, no send errors) |
-| `test_ui_hangs.ps1` | Sleep / Wait / CPU, multi-export Sleep, and two sessions | Matching IDs, identical endpoint stacks/views, disjoint durations, labeled ordinary CPU/wall coverage, wait suppression, an endpoint-free middle export and lifecycle checks |
+| `test_ui_hangs.ps1` | Sleep / Wait / CPU, multi-export Sleep, and two sessions | Matching IDs, identical endpoint stacks, disjoint durations, labeled ordinary CPU/wall coverage, wait suppression, an endpoint-free middle export and lifecycle checks |
 | `test_restart_soak.ps1` | Repeated sessions on one window | IDs advance without leaking across sessions, stop during a hang emits no end, stale probes cannot end the new hang, and thread/handle counts and private memory remain bounded |
 
 ## Regular regression tests
@@ -208,7 +216,7 @@ Outputs a JSON array of samples with resolved string and numeric labels:
 
 ```json
 [
-  { "labels": { "rum.view_id": "111...", "trace endpoint": "HomePage", "thread_name": "UIApp_Main", "hang id": 3 } },
+  { "labels": { "process_id": "42", "thread id": 12, "thread_name": "UIApp_Main", "UIHang": "true", "hang id": 3 } },
   { "labels": { "thread_name": "Worker" } }
 ]
 ```

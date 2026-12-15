@@ -40,9 +40,9 @@ build\src\Tests\Debug\Tests.exe
 | `SamplesCollectorTests.cpp` | `SamplesCollector` rollback when either worker cannot be created, explicit `Abort`, final export once (also with concurrent `Stop`), repeated `Stop`, per-instance shutdown state, and destruction |
 | `StackSamplerLoopTests.cpp` | One-shot loop lifecycle, immediate wake-up on `Stop`, no sample after a stop request; CPU/wall samples from two marked threads and an unaffected control, with wait suppression per thread |
 | `ThreadListTests.cpp` | Thread registration, iteration and session reset, including the atomic current hang ID |
-| `RumContextTests.cpp` | RUM context structs, `Profiler` RUM state management, `Sample` view context, `ProfileExporter` RUM tags/labels |
+| `RumContextTests.cpp` | RUM application and session state, rotation, completed-session records, and compatible JSON metadata |
 | `UiHangDetectorLifetimeTests.cpp` | `UiHangDetector` activation rollback and retry for each stage, active-instance lifetime, teardown order, and hook callback or probe post racing `Stop`/destruction, driven through a fake runtime |
-| `UiHangDetectorSessionTests.cpp` | Stale probes, increasing hang IDs across restarts, stop without recovery, reuse of the start stack and view, and fresh recovery capture after a failed start |
+| `UiHangDetectorSessionTests.cpp` | Stale probes, increasing hang IDs across restarts, stop without recovery, reuse of the start stack, and fresh recovery capture after a failed start |
 | `UiHangProfileTests.cpp` | Provider values and phase labels, one hang spanning two or four callback/HTTP exports, and overlapping hangs on two synthetic threads plus an unlabeled control |
 
 ## Integration Tests

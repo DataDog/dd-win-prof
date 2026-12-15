@@ -13,6 +13,7 @@ class UiHangSerializationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.profiles = exported_profiles(
+            "ProfilingDataCallbackTests.SamplesWithLabelsSurviveStringClearBoundary:"
             "UiHangProfileTest.CallbackKeepsWaitAndHangCustomSlotsAcrossTwoFlushes:"
             "UiHangProfileTest.HttpKeepsWaitAndHangCustomSlotsAcrossTwoFlushes:"
             "UiHangProfileTest.PartialEndpointsAcrossFlushesDoNotInventDurations:"
@@ -102,6 +103,25 @@ class UiHangSerializationTests(unittest.TestCase):
 
     def test_callback_values_survive_two_flushes(self):
         self.check_cycles("hang")
+
+    def test_callback_labels_survive_string_clear_after_tenth_export(self):
+        # The fixture records the actual process and thread IDs in each filename.
+        names = [name for name in self.profiles if name.startswith("reset-")]
+        self.assertEqual(len(names), 11)
+        _, pid, tid, _ = names[0].split("-")
+        for cycle in range(1, 12):
+            with self.subTest(cycle=cycle):
+                profile = self.profiles[f"reset-{pid}-{tid}-{cycle}"]
+                self.assertEqual(len(profile.sample), 1)
+                labels = extract_labels(profile)[0]["labels"]
+                self.assertEqual(labels["process_id"], pid)
+                self.assertEqual(labels["thread id"], int(tid))
+                self.assertEqual(labels["thread_name"], "ResetFixture")
+                self.assertEqual(labels["UIHang"], "true" if cycle % 2 == 0 else "false")
+                self.assertIs(type(labels["hang id"]), int)
+                self.assertEqual(labels["hang id"], cycle)
+                self.assertNotIn("rum.view_id", labels)
+                self.assertNotIn("trace endpoint", labels)
 
     def test_http_values_survive_two_flushes(self):
         if "http-1" not in self.profiles:

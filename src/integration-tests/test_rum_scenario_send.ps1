@@ -103,75 +103,7 @@ if ($logFiles.Count -gt 0) {
     Assert ($null -eq $sendErrorMatch) "No 'Send profile failed' errors in log"
 }
 
-# -- Validate pprof content ----------------------------------------------------
-
-$pprofFiles = Get-ChildItem -Path $pprofDir -Filter "*.pprof" -ErrorAction SilentlyContinue
-Assert ($pprofFiles.Count -gt 0) "At least one .pprof file was written ($($pprofFiles.Count) found)"
-
-$allSamples = @()
-
-foreach ($pprofFile in $pprofFiles) {
-    $jsonOutput = Invoke-PprofLabels $scriptDir $pythonCmd $pprofFile.FullName
-    if ($null -eq $jsonOutput) {
-        Assert $false "Failed to decode $($pprofFile.Name)"
-        continue
-    }
-    $allSamples += @($jsonOutput | ConvertFrom-Json)
-}
-
-Assert ($allSamples.Count -gt 0) "Parsed samples from pprof files ($($allSamples.Count) total)"
-
-$samplesWithViewLabels = @($allSamples | Where-Object {
-    $_.labels.PSObject.Properties['rum.view_id'] -or $_.labels.PSObject.Properties['trace endpoint']
-})
-Assert ($samplesWithViewLabels.Count -eq 0) "No samples carry obsolete RUM view labels"
-
-# -- Validate .rum-views.json content ------------------------------------------
-
-$rumSessionId2 = "99999999-2222-3333-4444-555555555555"
-
-$jsonFiles = Get-ChildItem -Path $pprofDir -Filter "*.rum-views.json" -ErrorAction SilentlyContinue
-Assert ($jsonFiles.Count -gt 0) "At least one .rum-views.json file was written ($($jsonFiles.Count) found)"
-
-$allSessionEntries = @()
-
-foreach ($jsonFile in $jsonFiles) {
-    $rumData = Get-Content $jsonFile.FullName -Raw | ConvertFrom-Json
-    $profile = $jsonFile.FullName -replace '\.rum-views\.json$', '.zstd.pprof'
-    Assert (Test-Path -LiteralPath $profile -PathType Leaf) "$($jsonFile.Name) has a matching profile"
-    Assert ($rumData.views -is [array] -and $rumData.views.Count -eq 0) "$($jsonFile.Name) contains an empty views array"
-    Assert ($rumData.sessions -is [array]) "$($jsonFile.Name) contains a sessions array"
-    if ($null -ne $rumData.sessions) {
-        $allSessionEntries += $rumData.sessions
-    }
-}
-
-# -- Validate session records --------------------------------------------------
-
-Assert ($allSessionEntries.Count -eq (2 * $Iterations)) `
-    "Exactly two completed sessions per iteration ($($allSessionEntries.Count) total)"
-
-$s1Records = @($allSessionEntries | Where-Object { $_.sessionId -eq $rumSessionId })
-Assert ($s1Records.Count -eq $Iterations) `
-    "Session S1 ($rumSessionId) has completed records ($($s1Records.Count) found, expected $Iterations)"
-
-foreach ($s1 in $s1Records) {
-    Assert ($s1.duration -gt 0) `
-        "Session S1 record has positive duration (got $($s1.duration))"
-    Assert ($s1.startClocks.timeStamp -gt 0) `
-        "Session S1 record has positive timestamp (got $($s1.startClocks.timeStamp))"
-}
-
-$s2Records = @($allSessionEntries | Where-Object { $_.sessionId -eq $rumSessionId2 })
-Assert ($s2Records.Count -eq $Iterations) `
-    "Session S2 ($rumSessionId2) has completed records ($($s2Records.Count) found, expected $Iterations)"
-
-foreach ($s2 in $s2Records) {
-    Assert ($s2.duration -gt 0) `
-        "Session S2 record has positive duration (got $($s2.duration))"
-    Assert ($s2.startClocks.timeStamp -gt 0) `
-        "Session S2 record has positive timestamp (got $($s2.startClocks.timeStamp))"
-}
+Assert-RumScenarioOutput $pprofDir $pythonCmd $rumSessionId $Iterations
 
 # -- Summary & cleanup --------------------------------------------------------
 
