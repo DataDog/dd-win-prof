@@ -118,10 +118,6 @@ HANDLE DuplicateCurrentThread() {
   return handle;
 }
 
-class NoRumView : public IRumViewContextProvider {
- public:
-  bool GetCurrentViewContext(RumViewContext&) const override { return false; }
-};
 }  // namespace
 
 class UiHangDetectorLifetimeTests : public ::testing::Test {
@@ -628,9 +624,9 @@ class UiHangDetectorLifetimeTests : public ::testing::Test {
   }
 
   std::unique_ptr<UiHangDetector> MakeDetector() {
-    return std::unique_ptr<UiHangDetector>(new UiHangDetector(
-        kSessionId, kProbeMessage, &_hangProvider, &_rumViewProvider, _runtime
-    ));
+    return std::unique_ptr<UiHangDetector>(
+        new UiHangDetector(kSessionId, kProbeMessage, &_hangProvider, _runtime)
+    );
   }
 
   static HookView ObserveHook() {
@@ -658,8 +654,7 @@ class UiHangDetectorLifetimeTests : public ::testing::Test {
   }
 
   static bool HasProviders(const UiHangDetector& detector) {
-    return detector._pHangProvider != nullptr &&
-           detector._pRumViewContextProvider != nullptr;
+    return detector._pHangProvider != nullptr;
   }
 
   // no active detector, hook, watchdog, event, window or thread is left behind
@@ -714,7 +709,6 @@ class UiHangDetectorLifetimeTests : public ::testing::Test {
 
   SampleValueTypeProvider _valueTypes;
   UiHangProvider _hangProvider{_valueTypes};
-  NoRumView _rumViewProvider;
   ThreadList _threadList;
   FakeRuntime _runtime;
 };
@@ -731,7 +725,7 @@ TEST_F(UiHangDetectorLifetimeTests, UnusedDetectorTouchesNothing) {
 }
 
 TEST_F(UiHangDetectorLifetimeTests, PublicConstructorUsesProductionRuntime) {
-  UiHangDetector detector(kSessionId, kProbeMessage, &_hangProvider, &_rumViewProvider);
+  UiHangDetector detector(kSessionId, kProbeMessage, &_hangProvider);
   detector.Stop();
 }
 

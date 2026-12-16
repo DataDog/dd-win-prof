@@ -114,35 +114,11 @@ DD_WIN_PROF_API void StopProfiler() {
   profiler->StopProfiling();
 }
 
-DD_WIN_PROF_API bool EnterView(const char* viewName) {
-  auto profiler = Profiler::GetInstance();
-  if (profiler == nullptr) {
-    return false;
-  }
-  return profiler->EnterView(viewName);
-}
-
-DD_WIN_PROF_API bool LeaveCurrentView() {
-  auto profiler = Profiler::GetInstance();
-  if (profiler == nullptr) {
-    return false;
-  }
-  return profiler->LeaveCurrentView();
-}
-
 DD_WIN_PROF_API bool SetRumSession(const RumSessionContext* pContext) {
   auto profiler = Profiler::GetInstance();
   if (profiler == nullptr) {
     return false;
   }
   return profiler->SetRumSession(pContext);
-}
-
-DD_WIN_PROF_API bool SetRumView(const RumViewValues* pContext) {
-  auto profiler = Profiler::GetInstance();
-  if (profiler == nullptr) {
-    return false;
-  }
-  return profiler->SetRumView(pContext);
 }
 }

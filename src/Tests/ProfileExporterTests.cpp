@@ -82,6 +82,12 @@ class ProfileExporterExportTests : public ::testing::Test {
       ));
   }
 
+  static void SetInvalidSourceFile(ProfileExporter& exp, uint64_t address) {
+    auto& symbol = exp._persistentSymbolCache[address];
+    symbol.FunctionName = "valid-function";
+    symbol.FileName = "\xff\xfe";
+  }
+
   void CheckInvalidLabelKeys() {
     ASSERT_TRUE(exporter->Export());
     auto labels = exporter->_sampleLabels;
@@ -421,8 +427,8 @@ TEST_F(ProfileExporterExportTests, StandaloneHttpExporterDisabledInSdkBuild) {
 }
 #endif
 
-TEST(ProfileExporterBuildRumTags, NoApplicationIdNoSessionsNoViewsProducesEmptyList) {
-  auto tags = ProfileExporter::BuildRumTags("", {}, {});
+TEST(ProfileExporterBuildRumTags, NoApplicationIdOrSessionsProducesEmptyList) {
+  auto tags = ProfileExporter::BuildRumTags("", {});
   EXPECT_TRUE(tags.empty());
 }
 
@@ -467,42 +473,28 @@ TEST(ProfileExporterBuildRumTags, EmptyApplicationIdSuppressesAppEntryOnly) {
 }
 
 TEST(ProfileExporterBuildRumTags, EmptyIdsAreSkipped) {
-  auto tags =
-      ProfileExporter::BuildRumTags("app-uuid", {"s1", "", "s2"}, {"", "v1", "", "v2"});
-  ASSERT_EQ(tags.size(), 5u);
+  auto tags = ProfileExporter::BuildRumTags("app-uuid", {"s1", "", "s2"});
+  ASSERT_EQ(tags.size(), 3u);
   EXPECT_EQ(tags[0].first, "rum.application_id");
   EXPECT_EQ(tags[1], std::make_pair(std::string("rum.session_id"), std::string("s1")));
   EXPECT_EQ(tags[2], std::make_pair(std::string("rum.session_id"), std::string("s2")));
-  EXPECT_EQ(tags[3], std::make_pair(std::string("rum.view_id"), std::string("v1")));
-  EXPECT_EQ(tags[4], std::make_pair(std::string("rum.view_id"), std::string("v2")));
 }
 
-TEST(ProfileExporterBuildRumTags, ViewsWithoutApplicationOrSessionsEmitOneEntryEach) {
-  auto tags = ProfileExporter::BuildRumTags("", {}, {"v1", "v2"});
-  ASSERT_EQ(tags.size(), 2u);
-  EXPECT_EQ(tags[0], std::make_pair(std::string("rum.view_id"), std::string("v1")));
-  EXPECT_EQ(tags[1], std::make_pair(std::string("rum.view_id"), std::string("v2")));
-}
-
-TEST(ProfileExporterBuildRumTags, AllSessionAndViewIdsAreEmittedWithoutACap) {
+TEST(ProfileExporterBuildRumTags, AllSessionIdsAreEmittedWithoutACap) {
   std::vector<std::string> sessionIds;
-  std::vector<std::string> viewIds;
   for (size_t i = 0; i < 32; ++i) {
     sessionIds.push_back("s" + std::to_string(i));
-    viewIds.push_back("v" + std::to_string(i));
   }
-
-  auto tags = ProfileExporter::BuildRumTags("app-uuid", sessionIds, viewIds);
-  ASSERT_EQ(tags.size(), 1u + sessionIds.size() + viewIds.size());
-  EXPECT_EQ(tags[0].first, "rum.application_id");
-  EXPECT_EQ(tags[0].second, "app-uuid");
+  auto tags = ProfileExporter::BuildRumTags("app-uuid", sessionIds);
+  ASSERT_EQ(tags.size(), 1u + sessionIds.size());
+  EXPECT_EQ(
+      tags[0],
+      std::make_pair(std::string("rum.application_id"), std::string("app-uuid"))
+  );
   for (size_t i = 0; i < sessionIds.size(); ++i) {
-    EXPECT_EQ(tags[1 + i].first, "rum.session_id");
-    EXPECT_EQ(tags[1 + i].second, sessionIds[i]);
-  }
-  for (size_t i = 0; i < viewIds.size(); ++i) {
-    EXPECT_EQ(tags[1 + sessionIds.size() + i].first, "rum.view_id");
-    EXPECT_EQ(tags[1 + sessionIds.size() + i].second, viewIds[i]);
+    EXPECT_EQ(
+        tags[1 + i], std::make_pair(std::string("rum.session_id"), sessionIds[i])
+    );
   }
 }
 
@@ -547,9 +539,6 @@ std::string Tag(const std::string& body, const std::string& name) {
 class ExportRumRecords : public IRumRecordProvider {
  public:
   std::string GetApplicationId() const override { return "test-application"; }
-  void ConsumeViewRecords(std::vector<RumViewRecord>& records) override {
-    records = {{1700000000000, 1000, "test-view", "Test view", {1000000, 3000000}}};
-  }
   void ConsumeSessionRecords(std::vector<RumSessionRecord>& records) override {
     records = {{1700000000000, 1000, "test-session"}};
   }
@@ -589,10 +578,6 @@ TEST_F(
           "service:exporter-test",
           "test-application",
           "\"internal\":{",
-          "\"viewId\":\"test-view\"",
-          "\"viewName\":\"Test view\"",
-          "\"cpuTimeNs\":1000000",
-          "\"waitTimeNs\":3000000",
           "\"sessionId\":\"test-session\"",
           "\"timeStamp\":1700000000000",
           "\"duration\":1000"}) {
@@ -600,7 +585,8 @@ TEST_F(
     }
     EXPECT_EQ(Tag(body, "rum.application_id"), "test-application");
     EXPECT_EQ(Tag(body, "rum.session_id"), "test-session");
-    EXPECT_EQ(Tag(body, "rum.view_id"), "test-view");
+    EXPECT_TRUE(Tag(body, "rum.view_id").empty());
+    EXPECT_NE(body.find("\"views\":[]"), std::string::npos);
     EXPECT_EQ(Tag(body, "profile_seq"), std::to_string(i));
     EXPECT_FALSE(Tag(body, "runtime-id").empty());
     EXPECT_EQ(Tag(body, "runtime-id"), Tag(requests[0].body, "runtime-id"));
@@ -613,13 +599,9 @@ TEST_F(
 TEST_F(ProfileExporterExportTests, HttpEmitsAllRumTagsWithoutACapOrStaleIds) {
   class BufferedRumRecords : public IRumRecordProvider {
    public:
-    std::vector<RumViewRecord> views;
     std::vector<RumSessionRecord> sessions;
 
     std::string GetApplicationId() const override { return "test-application"; }
-    void ConsumeViewRecords(std::vector<RumViewRecord>& records) override {
-      views.swap(records);
-    }
     void ConsumeSessionRecords(std::vector<RumSessionRecord>& records) override {
       sessions.swap(records);
     }
@@ -627,10 +609,8 @@ TEST_F(ProfileExporterExportTests, HttpEmitsAllRumTagsWithoutACapOrStaleIds) {
   } records;
 
   records.sessions.push_back({});
-  records.views.push_back({});
   for (size_t i = 0; i < 32; ++i) {
     records.sessions.push_back({0, 1, "session-" + std::to_string(i)});
-    records.views.push_back({0, 1, "view-" + std::to_string(i), "", {}});
   }
 
   LocalHttpServer server;
@@ -660,12 +640,9 @@ TEST_F(ProfileExporterExportTests, HttpEmitsAllRumTagsWithoutACapOrStaleIds) {
         tags.find(",rum.session_id:session-" + std::to_string(i) + ","),
         std::string::npos
     );
-    EXPECT_NE(
-        tags.find(",rum.view_id:view-" + std::to_string(i) + ","), std::string::npos
-    );
   }
   EXPECT_EQ(body.find("rum.session_id:,"), std::string::npos);
-  EXPECT_EQ(body.find("rum.view_id:,"), std::string::npos);
+  EXPECT_TRUE(Tag(body, "rum.view_id").empty());
   EXPECT_EQ(Tag(requests[1].body, "rum.application_id"), "test-application");
   EXPECT_TRUE(Tag(requests[1].body, "rum.session_id").empty());
   EXPECT_TRUE(Tag(requests[1].body, "rum.view_id").empty());
@@ -678,11 +655,8 @@ TEST_F(ProfileExporterExportTests, HttpReadsApplicationIdSetWhileRecordsAreConsu
     std::string applicationId;
 
     std::string GetApplicationId() const override { return applicationId; }
-    void ConsumeViewRecords(std::vector<RumViewRecord>& records) override {
-      applicationId = "late-application";
-      records = {{0, 1, "late-view", "", {}}};
-    }
     void ConsumeSessionRecords(std::vector<RumSessionRecord>& records) override {
+      applicationId = "late-application";
       records = {{0, 1, "late-session"}};
     }
     std::string GetCurrentSessionId() const override { return {}; }
@@ -701,7 +675,6 @@ TEST_F(ProfileExporterExportTests, HttpReadsApplicationIdSetWhileRecordsAreConsu
   ASSERT_EQ(requests.size(), 1u);
   EXPECT_EQ(Tag(requests[0].body, "rum.application_id"), "late-application");
   EXPECT_EQ(Tag(requests[0].body, "rum.session_id"), "late-session");
-  EXPECT_EQ(Tag(requests[0].body, "rum.view_id"), "late-view");
 }
 
 TEST_F(ProfileExporterExportTests, HttpResponsePolicyAcrossFinalThreadTransition) {
@@ -886,7 +859,7 @@ TEST_F(ProfileExporterExportTests, HttpCustomDefinitionsSurviveReset) {
 }
 #endif  // DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER
 
-TEST_F(ProfileExporterExportTests, OptionalInvalidUtf8LabelPreservesSample) {
+TEST_F(ProfileExporterExportTests, OptionalInvalidUtf8FilenamePreservesSample) {
   std::vector<uint8_t> delivered;
   auto callback = [](const ProfilingData* data, void* userData) {
     if (data && data->result == 0 && data->pprof_bytes && data->pprof_size > 0) {
@@ -897,9 +870,7 @@ TEST_F(ProfileExporterExportTests, OptionalInvalidUtf8LabelPreservesSample) {
   ProfileExporter exp(config.get(), sampleTypes, nullptr, callback, &delivered);
   ASSERT_TRUE(exp.Initialize());
   auto sample = CreateTestSample();
-  // Valid view_id with invalid UTF-8 view_name: optional label must be omitted
-  // rather than discarding the entire sample.
-  sample->SetRumViewContext({"valid-view-id", std::string("\xff\xfe", 2)});
+  SetInvalidSourceFile(exp, sample->GetFrames().front());
   EXPECT_TRUE(exp.Add(sample));
   EXPECT_EQ(exp.ExportFinal(), FinalExportStatus::Delivered);
   exp.Cleanup();
@@ -968,13 +939,9 @@ void DD_WIN_PROF_CALL RecordFinalCallback(const ProfilingData* data, void* userD
 class BufferedRumRecords : public IRumRecordProvider {
  public:
   std::string applicationId;
-  std::vector<RumViewRecord> views;
   std::vector<RumSessionRecord> sessions;
 
   std::string GetApplicationId() const override { return applicationId; }
-  void ConsumeViewRecords(std::vector<RumViewRecord>& records) override {
-    views.swap(records);
-  }
   void ConsumeSessionRecords(std::vector<RumSessionRecord>& records) override {
     sessions.swap(records);
   }
@@ -1076,7 +1043,7 @@ TEST_F(
       auto sample = CreateTestSample();
       sample->SetHangId(index);
       ASSERT_TRUE(exp.Add(sample));
-      records.views = {{0, 1, std::format("view-{}", index), "view", {}}};
+      records.sessions = {{0, 1, std::format("session-{}", index)}};
       ExportAt(exp, 1700000000123, flush == 1);
     }
   }
@@ -1091,7 +1058,8 @@ TEST_F(
     auto bytes = read(exportPathPrefix + ".zstd.pprof");
     ASSERT_FALSE(bytes.empty());
     EXPECT_NE(
-        read(exportPathPrefix + ".rum-views.json").find(std::format("view-{}", index)),
+        read(exportPathPrefix + ".rum-views.json")
+            .find(std::format("session-{}", index)),
         std::string::npos
     );
     WriteTestProfile(
@@ -1309,7 +1277,6 @@ TEST_F(ProfileExporterExportTests, FailedFinalDeliveryDoesNotLeakIntoNextSession
     {
       LocalHttpServer server({403});
       auto httpConfig = HttpConfiguration(server);
-      records.views = {{0, 1, "stale-view", "Stale", {}}};
       records.sessions = {{0, 1, "stale-session"}};
       ProfileExporter session(
           &httpConfig,
@@ -1329,12 +1296,11 @@ TEST_F(ProfileExporterExportTests, FailedFinalDeliveryDoesNotLeakIntoNextSession
       session.Cleanup();
       EXPECT_EQ(server.Requests().size(), buildFails ? 0u : 1u);
     }
-    EXPECT_TRUE(records.views.empty());
     EXPECT_TRUE(records.sessions.empty());
 
     LocalHttpServer server;
     auto httpConfig = HttpConfiguration(server);
-    records.views = {{0, 1, "fresh-view", "Fresh", {}}};
+    records.sessions = {{0, 1, "fresh-session"}};
     ProfileExporter next(&httpConfig, sampleTypes, &records);
     ASSERT_TRUE(next.Initialize());
     ASSERT_TRUE(next.Add(CreateTestSample()));
@@ -1343,7 +1309,7 @@ TEST_F(ProfileExporterExportTests, FailedFinalDeliveryDoesNotLeakIntoNextSession
     const auto requests = server.Requests();
     ASSERT_EQ(requests.size(), 1u);
     EXPECT_EQ(Tag(requests[0].body, "profile_seq"), "0");
-    EXPECT_EQ(Tag(requests[0].body, "rum.view_id"), "fresh-view");
+    EXPECT_EQ(Tag(requests[0].body, "rum.session_id"), "fresh-session");
     EXPECT_EQ(requests[0].body.find("stale-"), std::string::npos);
   }
 }
@@ -1442,19 +1408,17 @@ TEST_F(RumContextTests, AppIdSetDuringRunReachesTheFreshExporterAfterRestart) {
   *Profiler::GetConfiguration() = HttpConfiguration(server);
   Profiler profiler;
   RumSessionContext session{"app-1", "session-1"};
-  RumViewValues firstView{"view-1", "First"};
-  RumViewValues secondView{"view-2", "Second"};
 
   ASSERT_TRUE(profiler.StartProfiling());
   ASSERT_TRUE(profiler.SetRumSession(&session));
-  ASSERT_TRUE(profiler.SetRumView(&firstView));
-  ASSERT_TRUE(profiler.SetRumView(nullptr));
+  ASSERT_TRUE(profiler.SetRumSession(nullptr));
   profiler.StopProfiling();
 
   // The first run's exporter is destroyed: these updates reach only the RUM state,
   // and the second run's exporter reads it.
-  ASSERT_TRUE(profiler.SetRumView(&secondView));
-  ASSERT_TRUE(profiler.SetRumView(nullptr));
+  session.session_id = "session-2";
+  ASSERT_TRUE(profiler.SetRumSession(&session));
+  ASSERT_TRUE(profiler.SetRumSession(nullptr));
   ASSERT_TRUE(profiler.StartProfiling());
   profiler.StopProfiling();
 
@@ -1462,9 +1426,13 @@ TEST_F(RumContextTests, AppIdSetDuringRunReachesTheFreshExporterAfterRestart) {
   const auto requests = server.Requests();
   ASSERT_EQ(requests.size(), 2u);
   EXPECT_EQ(Tag(requests[0].body, "rum.application_id"), "app-1");
-  EXPECT_EQ(Tags(requests[0].body, "rum.view_id"), std::vector<std::string>{"view-1"});
+  EXPECT_EQ(
+      Tags(requests[0].body, "rum.session_id"), std::vector<std::string>{"session-1"}
+  );
   EXPECT_EQ(Tag(requests[1].body, "rum.application_id"), "app-1");
-  EXPECT_EQ(Tags(requests[1].body, "rum.view_id"), std::vector<std::string>{"view-2"});
+  EXPECT_EQ(
+      Tags(requests[1].body, "rum.session_id"), std::vector<std::string>{"session-2"}
+  );
 }
 
 TEST_F(RumContextTests, ConcurrentRumUpdatesAreExportedExactlyOnce) {
@@ -1474,14 +1442,14 @@ TEST_F(RumContextTests, ConcurrentRumUpdatesAreExportedExactlyOnce) {
   ProfileExporter exp(&httpConfig, sampleTypes, &profiler);
   ASSERT_TRUE(exp.Initialize());
 
-  constexpr size_t viewCount = 200;
+  constexpr size_t sessionCount = 200;
   std::atomic<bool> done = false;
   std::thread writer([&] {
-    RumSessionContext session{"app-1", "session-1"};
-    EXPECT_TRUE(profiler.SetRumSession(&session));
-    for (size_t i = 0; i < viewCount; ++i) {
-      EXPECT_TRUE(profiler.EnterView("page"));
-      EXPECT_TRUE(profiler.LeaveCurrentView());
+    for (size_t i = 0; i < sessionCount; ++i) {
+      const auto id = "session-" + std::to_string(i);
+      const RumSessionContext session{"app-1", id.c_str()};
+      EXPECT_TRUE(profiler.SetRumSession(&session));
+      EXPECT_TRUE(profiler.SetRumSession(nullptr));
       if (i % 20 == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
@@ -1500,12 +1468,14 @@ TEST_F(RumContextTests, ConcurrentRumUpdatesAreExportedExactlyOnce) {
   EXPECT_TRUE(server.Error().empty()) << server.Error();
   const auto requests = server.Requests();
   ASSERT_GE(requests.size(), 2u);
-  std::vector<std::string> viewIds;
+  std::vector<std::string> sessionIds;
   for (const auto& request : requests) {
-    for (auto& id : Tags(request.body, "rum.view_id")) viewIds.push_back(id);
+    for (auto& id : Tags(request.body, "rum.session_id")) sessionIds.push_back(id);
   }
-  EXPECT_EQ(viewIds.size(), viewCount);
-  EXPECT_EQ(std::set<std::string>(viewIds.begin(), viewIds.end()).size(), viewCount);
+  EXPECT_EQ(sessionIds.size(), sessionCount);
+  EXPECT_EQ(
+      std::set<std::string>(sessionIds.begin(), sessionIds.end()).size(), sessionCount
+  );
   EXPECT_EQ(Tag(requests.back().body, "rum.application_id"), "app-1");
 }
 
@@ -1513,12 +1483,9 @@ TEST_F(RumContextTests, CallbackRunDiscardsRecordsAndLaterHttpRunSendsOnlyNewOne
   LocalHttpServer server;
   auto httpConfig = HttpConfiguration(server);
   Profiler profiler;
-  RumSessionContext session{"app-1", "session-1"};
-  RumViewValues callbackView{"view-callback", ""};
-  RumViewValues httpView{"view-http", ""};
+  RumSessionContext session{"app-1", "session-callback"};
   ASSERT_TRUE(profiler.SetRumSession(&session));
-  ASSERT_TRUE(profiler.SetRumView(&callbackView));
-  ASSERT_TRUE(profiler.SetRumView(nullptr));
+  ASSERT_TRUE(profiler.SetRumSession(nullptr));
 
   FinalCallbackState state;
   {
@@ -1529,8 +1496,9 @@ TEST_F(RumContextTests, CallbackRunDiscardsRecordsAndLaterHttpRunSendsOnlyNewOne
     EXPECT_EQ(callbackRun.ExportFinal(), FinalExportStatus::Delivered);
     callbackRun.Cleanup();
   }
-  ASSERT_TRUE(profiler.SetRumView(&httpView));
-  ASSERT_TRUE(profiler.SetRumView(nullptr));
+  session.session_id = "session-http";
+  ASSERT_TRUE(profiler.SetRumSession(&session));
+  ASSERT_TRUE(profiler.SetRumSession(nullptr));
   {
     ProfileExporter httpRun(&httpConfig, sampleTypes, &profiler);
     ASSERT_TRUE(httpRun.Initialize());
@@ -1544,8 +1512,8 @@ TEST_F(RumContextTests, CallbackRunDiscardsRecordsAndLaterHttpRunSendsOnlyNewOne
   ASSERT_EQ(requests.size(), 1u);
   EXPECT_EQ(Tag(requests[0].body, "rum.application_id"), "app-1");
   EXPECT_EQ(
-      Tags(requests[0].body, "rum.view_id"), std::vector<std::string>{"view-http"}
+      Tags(requests[0].body, "rum.session_id"), std::vector<std::string>{"session-http"}
   );
-  EXPECT_EQ(requests[0].body.find("view-callback"), std::string::npos);
+  EXPECT_EQ(requests[0].body.find("session-callback"), std::string::npos);
 }
 #endif  // DD_WIN_PROF_ENABLE_STANDALONE_EXPORTER

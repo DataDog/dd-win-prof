@@ -24,12 +24,15 @@ This is a Windows native profiler that performs CPU sampling and exports profile
 - Exports `SetupProfiler()`, `StartProfiler()` and `StopProfiler()` functions for controlling the profiler
 - Supports multiple sequential profiling sessions in one process (`Start` → optional UI-hang monitoring → `Stop` → `Start` again)
 - Rejects repeated starts, monitoring outside a running session, multiple monitored windows in one session, and stops without a running session
-- Exports `EnterView()` and `LeaveCurrentView()` for RUM view navigation
 
 **`include/internal/dd-win-rum-private.h`** - SDK-internal API shipped for dependency consumers
 - Exports `SetupProfilingDataCallback()` for SDK-managed profile delivery
-- Exports `SetRumSession()` and `SetRumView()` for fine-grained RUM context management
-- Pass `nullptr` to `SetRumSession()` to end the current session
+- `SetRumSession()` sets the application ID once per process. Change the session ID to rotate sessions or pass `nullptr` to complete the current session.
+
+**ABI break:** Remove calls to `EnterView()`, `LeaveCurrentView()` and `SetRumView()`
+and references to `RumViewValues`, then rebuild clients before upgrading. The DLL
+no longer exports those functions. Keep the old DLL with clients that still import
+them, or the application may fail to load.
 
 ### Core Profiler Management
 
@@ -117,7 +120,7 @@ previous sessions do not acknowledge the current one.
 `UiHangProvider` emits `UIHang=true` at detection and `UIHang=false` at recovery.
 The first event charges time since the last non-hung check; the second charges
 time from detection to acknowledgement. Only these events carry `ui-hang-time`.
-Both use the raw stack and RUM view captured at detection. If the start capture
+Both use the raw stack captured at detection. If the start capture
 fails, its event is missing; recovery tries a fresh capture under the same ID.
 
 The numeric `hang id` starts at 1 and increases across exports and sessions in
@@ -136,7 +139,6 @@ manufacture a recovery event or charge the remaining duration.
   - `_callstack` - Vector of instruction pointer addresses (max 256)
   - `_values` - Metrics values (CPU time, sample count, etc.)
   - `_threadInfo` - Associated thread information
-  - `_rumViewContext` - RUM view ID and name captured for the sample
   - `_uiHangSampleKind` - `None`, `Detected` or `Recovered`; only endpoints get `UIHang`
   - `_hangId` - Numeric hang ID at sampling time, or zero to omit the label
 - Configurable values array size (default: 16 slots)
@@ -156,7 +158,12 @@ manufacture a recovery event or charge the remaining duration.
 **`ProfileExporter.cpp/.h`** - Profile export manager
 - Receives samples from `SamplesCollector`
 - Adapts Windows metadata/labels to the pure C aggregation package; delivers owned Zstd bytes
-- Refreshes sample label keys after each export: `process_id`, `thread id`, `thread_name`, `rum.view_id`, `trace endpoint`, `UIHang` and `hang id`.
+- Refreshes sample label keys after each export: `process_id`, `thread id`, `thread_name`, `UIHang` and `hang id`.
+- Standalone export drains completed sessions before reading the application ID.
+  HTTP tags are `rum.application_id` and `rum.session_id`. Local metadata keeps
+  the `.rum-views.json` suffix and `{"views":[],"sessions":[...]}` envelope for
+  compatibility. Callback delivery discards completed records instead of sending
+  them on a later HTTP run.
 - Generates unique runtime IDs for profile identification
 
 **`PprofAggregator.cpp/.h`** - pure C aggregation adapter

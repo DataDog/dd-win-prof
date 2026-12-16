@@ -83,10 +83,7 @@ class IUiHangDetector {
 class UiHangDetector : public IUiHangDetector {
  public:
   UiHangDetector(
-      uint64_t sessionId,
-      UINT hangProbeMessageId,
-      UiHangProvider* pHangProvider,
-      IRumViewContextProvider* pRumViewContextProvider
+      uint64_t sessionId, UINT hangProbeMessageId, UiHangProvider* pHangProvider
   );
   ~UiHangDetector() noexcept override;
 
@@ -101,7 +98,6 @@ class UiHangDetector : public IUiHangDetector {
       uint64_t sessionId,
       UINT hangProbeMessageId,
       UiHangProvider* pHangProvider,
-      IRumViewContextProvider* pRumViewContextProvider,
       IUiHangDetectorRuntime& runtime
   );
 
@@ -114,7 +110,7 @@ class UiHangDetector : public IUiHangDetector {
   void ProcessMessage(const MSG& message);
   void WatchdogLoop();
   bool PostProbeMessage();
-  bool CaptureHangContext();
+  bool CaptureHangStack();
   void ClearHang();
   void AddHangSample(
       bool startHang,
@@ -145,7 +141,6 @@ class UiHangDetector : public IUiHangDetector {
   UINT _hangProbeMessageId;
   HWND _hWnd;
   UiHangProvider* _pHangProvider = nullptr;
-  IRumViewContextProvider* _pRumViewContextProvider = nullptr;
 
   std::shared_ptr<ThreadInfo> _pThreadInfo = nullptr;
   bool _isHookInstalled;
@@ -164,7 +159,6 @@ class UiHangDetector : public IUiHangDetector {
   uint64_t _currentHangId{0};
   std::array<uint64_t, MaxFrameCount> _hangStartCallstack;
   uint16_t _hangFrameCount{0};
-  RumViewContext _hangView;
 
   // timestamp when the probe message was processed
   std::atomic<std::chrono::nanoseconds> _processedProbeTimestamp;

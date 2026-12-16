@@ -67,24 +67,6 @@ class HungThread {
   std::thread _thread;
 };
 
-class FakeRumView : public IRumViewContextProvider {
- public:
-  void Set(const std::string& view) {
-    std::lock_guard<std::mutex> lock(_mutex);
-    _view = view;
-  }
-
-  bool GetCurrentViewContext(RumViewContext& context) const override {
-    std::lock_guard<std::mutex> lock(_mutex);
-    context = {_view, _view};
-    return true;
-  }
-
- private:
-  mutable std::mutex _mutex;
-  std::string _view;
-};
-
 // the hang samples of one profiling session
 struct SessionProviders {
   SampleValueTypeProvider valueTypes;
@@ -296,7 +278,6 @@ class UiHangDetectorSessionTests : public ::testing::Test {
     _threadList.AddThread(_uiThread.Id(), _uiThread.DuplicateHandle());
     _pThread = _threadList.GetThread(_uiThread.Id());
     ASSERT_NE(_pThread, nullptr);
-    _rumView.Set("detected-view");
   }
 
   void TearDown() override {
@@ -310,9 +291,9 @@ class UiHangDetectorSessionTests : public ::testing::Test {
   std::unique_ptr<UiHangDetector> MakeDetector(
       uint64_t sessionId, SessionProviders& providers
   ) {
-    return std::unique_ptr<UiHangDetector>(new UiHangDetector(
-        sessionId, kProbeMessage, &providers.hangs, &_rumView, _runtime
-    ));
+    return std::unique_ptr<UiHangDetector>(
+        new UiHangDetector(sessionId, kProbeMessage, &providers.hangs, _runtime)
+    );
   }
 
   // monitors the window and posts the first probe at time base
@@ -342,7 +323,6 @@ class UiHangDetectorSessionTests : public ::testing::Test {
     EXPECT_FALSE(_pThread->IsHangDetected());
     EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);
     EXPECT_EQ(detector._hangFrameCount, 0u);
-    EXPECT_TRUE(detector._hangView.view_id.empty());
     EXPECT_EQ(detector._pThreadInfo, nullptr);
     EXPECT_EQ(detector._pHangProvider, nullptr);
     EXPECT_EQ(UiHangDetector::_instance.load(), nullptr);
@@ -360,7 +340,6 @@ class UiHangDetectorSessionTests : public ::testing::Test {
     ASSERT_EQ(values.size(), 1u);
     EXPECT_EQ(values[0], std::chrono::nanoseconds(duration).count());
     EXPECT_FALSE(sample.GetFrames().empty());
-    EXPECT_EQ(sample.GetRumViewContext().view_id, "detected-view");
   }
 
   // declared before the runtime, which reports its thread ID as the window's thread
@@ -368,7 +347,6 @@ class UiHangDetectorSessionTests : public ::testing::Test {
   size_t _previousValuesCount = 0;
   ThreadList _threadList;
   std::shared_ptr<ThreadInfo> _pThread;
-  FakeRumView _rumView;
   FakeRuntime _runtime{_uiThread.Id()};
 };
 
@@ -543,7 +521,6 @@ TEST_F(UiHangDetectorSessionTests, HangRecoveredBeforeStopEndsOnce) {
   auto detector = StartDetector(41, providers, 0ms);
   DetectHang(0ms);
   const auto id = _pThread->GetCurrentHangId();
-  _rumView.Set("changed-during-hang");
 
   // Recovery must still succeed when a fresh stack walk is unavailable.
   auto saved = StackFrameCollector::GetLoaderFlagsState();
@@ -566,15 +543,12 @@ TEST_F(UiHangDetectorSessionTests, HangRecoveredBeforeStopEndsOnce) {
   EXPECT_EQ(samples[0].GetHangId(), id);
   EXPECT_EQ(samples[1].GetHangId(), id);
   EXPECT_TRUE(std::ranges::equal(samples[0].GetFrames(), samples[1].GetFrames()));
-  EXPECT_EQ(
-      samples[0].GetRumViewContext().view_name, samples[1].GetRumViewContext().view_name
-  );
   // Stop leaves the wait timestamp set by the recovery
   EXPECT_EQ(_pThread->SetLastWaitSampleTimestamp(0ns), 300ms);
   ExpectSessionCleared(*detector);
 }
 
-TEST_F(UiHangDetectorSessionTests, FailedSecondStartUsesFreshRecoveryContext) {
+TEST_F(UiHangDetectorSessionTests, FailedSecondStartRetriesStackCaptureOnRecovery) {
   SessionProviders providers;
   auto detector = StartDetector(41, providers, 0ms);
   DetectHang(0ms);
@@ -594,7 +568,6 @@ TEST_F(UiHangDetectorSessionTests, FailedSecondStartUsesFreshRecoveryContext) {
   auto id = _pThread->GetCurrentHangId();
   EXPECT_GT(id, firstId);
   EXPECT_TRUE(providers.Drain().empty());
-  _rumView.Set("fresh-view");
   _runtime.SetTime(600ms);
   _runtime.Deliver(Probe(41));
   _runtime.RunTick();
@@ -603,7 +576,6 @@ TEST_F(UiHangDetectorSessionTests, FailedSecondStartUsesFreshRecoveryContext) {
   ASSERT_EQ(samples.size(), 1u);
   EXPECT_EQ(samples[0].GetUiHangSampleKind(), UiHangSampleKind::Recovered);
   EXPECT_EQ(samples[0].GetHangId(), id);
-  EXPECT_EQ(samples[0].GetRumViewContext().view_id, "fresh-view");
   EXPECT_FALSE(samples[0].GetFrames().empty());
   EXPECT_EQ(samples[0].GetTimestamp(), 600ms);
   EXPECT_EQ(samples[0].GetValues()[0], std::chrono::nanoseconds(100ms).count());

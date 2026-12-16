@@ -24,7 +24,7 @@
 //  2 : C++ calls
 //  3 : create CPU-bound threads
 //  4 : create threads waiting on different synchronization primitives
-//  5 : RUM context (view transitions)
+//  5 : RUM session rotation
 
 struct RunnerOptions {
   int scenario = 0;
@@ -355,16 +355,16 @@ void RunWaitingThreads() {
   ::DeleteCriticalSection(&g_criticalSection);
 }
 
-// Scenario 5: RUM context view transitions
+// Scenario 5: RUM session rotation
 
-void SetSession(const std::string& appId, const std::string& sessionId) {
+bool SetSession(const std::string& appId, const std::string& sessionId) {
   RumSessionContext ctx = {};
   ctx.application_id = appId.c_str();
   ctx.session_id = sessionId.c_str();
-  SetRumSession(&ctx);
+  return SetRumSession(&ctx);
 }
 
-// Per-view function chains: each view produces a distinct call stack.
+// Workload function chains: each phase produces a distinct call stack.
 // __declspec(noinline) prevents MSVC from collapsing them during optimization.
 
 // --- HomePage ---
@@ -412,39 +412,29 @@ __declspec(noinline) void ProfilePageView() {
   RenderTimeline();
 }
 
-void RunRumScenario(const std::string& appId, const std::string& sessionId) {
+bool RunRumScenario(const std::string& appId, const std::string& sessionId) {
   static const std::string sessionId2 = "99999999-2222-3333-4444-555555555555";
 
-  SetSession(appId, sessionId);
+  if (!SetSession(appId, sessionId)) return false;
 
-  // Explicit leave between views
-  EnterView("HomePage");
-  std::cout << "View 1: HomePage, session S1..." << std::endl;
+  std::cout << "HomePage workload, session S1..." << std::endl;
   HomePageView();
 
-  LeaveCurrentView();
-  std::cout << "No active view, session S1 (spinning 1s)..." << std::endl;
+  std::cout << "Between workloads, session S1 (spinning 1s)..." << std::endl;
   Spin(1000);
 
-  // Stacked view: SettingsPage completes HomePage's record automatically
-  EnterView("SettingsPage");
-  std::cout << "View 2: SettingsPage, session S1..." << std::endl;
+  std::cout << "SettingsPage workload, session S1..." << std::endl;
   SettingsPageView();
 
-  EnterView("ProfilePage");
-  std::cout << "View 3: ProfilePage, session S1 (stacked, completes SettingsPage)..."
-            << std::endl;
+  std::cout << "ProfilePage workload, session S1..." << std::endl;
   ProfilePageView();
 
-  LeaveCurrentView();
-
   // Session rotation: switch from S1 to S2
-  SetSession(appId, sessionId2);
-  EnterView("HomePage");
-  std::cout << "View 4: HomePage, session S2..." << std::endl;
+  if (!SetSession(appId, sessionId2)) return false;
+  std::cout << "HomePage workload, session S2..." << std::endl;
   HomePageView();
 
-  LeaveCurrentView();
+  return SetRumSession(nullptr);
 }
 
 int main(int argc, char* argv[]) {
@@ -461,7 +451,7 @@ int main(int argc, char* argv[]) {
                 : opts.scenario == 3 ? "Multi-threaded execution"
                 : opts.scenario == 4
                     ? "Waiting threads (mutex, semaphore, critical section, sleep)"
-                : opts.scenario == 5 ? "RUM context (view transitions)"
+                : opts.scenario == 5 ? "RUM session rotation"
                                      : "Unknown")
             << ")\n";
   std::cout << "Iterations: " << opts.iterations << "\n";
@@ -514,7 +504,11 @@ int main(int argc, char* argv[]) {
         break;
 
       case 5:
-        RunRumScenario(opts.rumApplicationId, opts.rumSessionId);
+        if (!RunRumScenario(opts.rumApplicationId, opts.rumSessionId)) {
+          std::cerr << "Failed to update the RUM session" << std::endl;
+          StopProfiler();
+          return -1;
+        }
         break;
 
       default:
@@ -574,7 +568,7 @@ void ShowHelp(const char* programName) {
   std::cout << "                           3 = Multi-threaded execution (CPU-bound)\n";
   std::cout << "                           4 = Waiting threads (mutex, semaphore, "
                "critical section, sleep)\n";
-  std::cout << "                           5 = RUM context (view transitions)\n";
+  std::cout << "                           5 = RUM session rotation\n";
   std::cout << "  --iterations <num>     Number of times to repeat the scenario\n\n";
 
   std::cout << "Service Information:\n";

@@ -218,16 +218,12 @@ class FakeComponentFactory final : public ISessionComponentFactory {
       Configuration* pConfiguration,
       ThreadList* pThreadList,
       CpuTimeProvider* pCpuTimeProvider,
-      WallTimeProvider* pWallTimeProvider,
-      IRumViewContextProvider* pRumViewContextProvider,
-      IViewVitalsAccumulator* pViewVitalsAccumulator
+      WallTimeProvider* pWallTimeProvider
   ) override {
     events.push_back("CreateSampler");
     Trigger(faults.createSampler);
     samplerConfiguration = pConfiguration;
     samplerThreadList = pThreadList;
-    samplerRumViewContextProvider = pRumViewContextProvider;
-    samplerViewVitalsAccumulator = pViewVitalsAccumulator;
     return std::make_unique<FakeSampler>(
         events,
         faults.startSampler,
@@ -236,15 +232,11 @@ class FakeComponentFactory final : public ISessionComponentFactory {
   }
 
   std::unique_ptr<IUiHangDetector> CreateUiHangDetector(
-      uint64_t sessionId,
-      UINT hangProbeMessageId,
-      UiHangProvider* pHangProvider,
-      IRumViewContextProvider* pRumViewContextProvider
+      uint64_t sessionId, UINT hangProbeMessageId, UiHangProvider* pHangProvider
   ) override {
     events.push_back("CreateDetector");
     detectorSessionId = sessionId;
     detectorProbeMessageId = hangProbeMessageId;
-    detectorRumViewContextProvider = pRumViewContextProvider;
     return std::make_unique<FakeDetector>(events, faults.monitorWindow, pHangProvider);
   }
 
@@ -260,11 +252,8 @@ class FakeComponentFactory final : public ISessionComponentFactory {
   IProfileExporter* collectorExporter = nullptr;
   Configuration* samplerConfiguration = nullptr;
   ThreadList* samplerThreadList = nullptr;
-  IRumViewContextProvider* samplerRumViewContextProvider = nullptr;
-  IViewVitalsAccumulator* samplerViewVitalsAccumulator = nullptr;
   uint64_t detectorSessionId = 0;
   UINT detectorProbeMessageId = 0;
-  IRumViewContextProvider* detectorRumViewContextProvider = nullptr;
 };
 
 // What Start creates before any thread runs, with every profiler enabled.
@@ -384,34 +373,6 @@ class HungWindowThread {
   std::thread _thread;
 };
 
-class ActiveRumView final : public IRumViewContextProvider {
- public:
-  bool GetCurrentViewContext(RumViewContext& context) const override {
-    context = {"view-id", "view-name"};
-    return true;
-  }
-};
-
-class RecordedViewVitals final : public IViewVitalsAccumulator {
- public:
-  bool AccumulateViewVitals(ViewVitalKind kind, int64_t valueNs) override {
-    if (kind == ViewVitalKind::WaitTime) {
-      if (valueNs > 0) {
-        ++positiveWaitSamples;
-      } else if (valueNs < 0) {
-        ++negativeWaitSamples;
-      } else {
-        ++zeroWaitSamples;
-      }
-    }
-    return true;
-  }
-
-  std::atomic<size_t> positiveWaitSamples = 0;
-  std::atomic<size_t> negativeWaitSamples = 0;
-  std::atomic<size_t> zeroWaitSamples = 0;
-};
-
 template <typename Predicate>
 bool WaitUntil(Predicate predicate) {
   auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -441,9 +402,7 @@ class ProfilingSessionTests : public ::testing::Test {
     Sample::SetValuesCount(_previousValuesCount);
   }
 
-  ProfilingSession::ProcessServices Services() {
-    return {&_threadList, &_rumViewContext, &_rumRecords, &_viewVitals};
-  }
+  ProfilingSession::ProcessServices Services() { return {&_threadList, &_rumRecords}; }
 
   // The components the DLL runs.
   std::unique_ptr<ProfilingSession> CreateSession(Recorder& recorder) {
@@ -513,26 +472,13 @@ class ProfilingSessionTests : public ::testing::Test {
     ADD_FAILURE() << "the fake exporter never calls the profiling callback";
   }
 
-  class NoRumView : public IRumViewContextProvider {
-   public:
-    bool GetCurrentViewContext(RumViewContext&) const override { return false; }
-  };
-
   class NoRumRecords : public IRumRecordProvider {
    public:
     std::string GetApplicationId() const override { return {}; }
-    void ConsumeViewRecords(std::vector<RumViewRecord>& records) override {
-      records.clear();
-    }
     void ConsumeSessionRecords(std::vector<RumSessionRecord>& records) override {
       records.clear();
     }
     std::string GetCurrentSessionId() const override { return {}; }
-  };
-
-  class NoViewVitals : public IViewVitalsAccumulator {
-   public:
-    bool AccumulateViewVitals(ViewVitalKind, int64_t) override { return true; }
   };
 
   // only passed to the fake detector
@@ -542,9 +488,7 @@ class ProfilingSessionTests : public ::testing::Test {
   size_t _previousValuesCount = 0;
   Configuration _configuration;
   ThreadList _threadList;
-  NoRumView _rumViewContext;
   NoRumRecords _rumRecords;
-  NoViewVitals _viewVitals;
   int _callbackUserData = 0;
   FakeComponentFactory _factory;
   uint64_t _lastSessionId = 0;
@@ -603,43 +547,29 @@ TEST_F(ProfilingSessionTests, RealComponentsOfSequentialSessionsShareOnlyProcess
   EXPECT_EQ(first.callbacks, 0);
 }
 
-TEST_F(
-    ProfilingSessionTests, RealComponentsStopDuringActiveHangKeepsWaitVitalsNonNegative
-) {
+TEST_F(ProfilingSessionTests, RealComponentsStopDuringActiveHangResetsWaitBaseline) {
   _configuration.SetCpuWallTimeSamplingPeriod(std::chrono::milliseconds(1));
   HungWindowThread hungWindow(_threadList);
   ASSERT_NE(hungWindow.Window(), nullptr);
   auto pUiThread = _threadList.GetThread(hungWindow.ThreadId());
   ASSERT_NE(pUiThread, nullptr);
 
-  ActiveRumView rumView;
-  RecordedViewVitals vitals;
   Recorder recorder;
-  auto session = std::make_unique<ProfilingSession>(
-      ++_lastSessionId,
-      _configuration,
-      RecordCallback,
-      &recorder,
-      ProfilingSession::ProcessServices{&_threadList, &rumView, &_rumRecords, &vitals}
-  );
+  auto session = CreateSession(recorder);
 
   ASSERT_TRUE(session->Start());
-  ASSERT_TRUE(WaitUntil([&] { return vitals.positiveWaitSamples.load() > 0; }));
+  ASSERT_TRUE(WaitUntil([&] {
+    return pUiThread->GetLastWaitSampleTimestamp().count() > 0;
+  }));
   ASSERT_TRUE(session->MonitorWindowHangs(hungWindow.Window(), ProbeMessageId()));
   ASSERT_TRUE(WaitUntil([&] { return pUiThread->IsHangDetected(); }));
 
-  const size_t suppressedBefore = vitals.zeroWaitSamples.load();
-  ASSERT_TRUE(WaitUntil([&] {
-    return vitals.zeroWaitSamples.load() > suppressedBefore;
-  }));
-
+  const auto baseline = pUiThread->GetLastWaitSampleTimestamp();
   session->Stop();
 
-  EXPECT_EQ(vitals.negativeWaitSamples.load(), 0u);
   EXPECT_FALSE(pUiThread->IsHangDetected());
   EXPECT_GT(
-      pUiThread->SetLastWaitSampleTimestamp(std::chrono::nanoseconds::zero()),
-      std::chrono::nanoseconds::zero()
+      pUiThread->SetLastWaitSampleTimestamp(std::chrono::nanoseconds::zero()), baseline
   );
   EXPECT_EQ(recorder.callbacks, 1);
   EXPECT_EQ(recorder.finalCallbacks, 1);
@@ -669,8 +599,6 @@ TEST_F(ProfilingSessionTests, StartCreatesComponentsThenStartsConsumersFirst) {
   EXPECT_EQ(_factory.rumRecordProvider, &_rumRecords);
   EXPECT_NE(_factory.collectorExporter, nullptr);
   EXPECT_EQ(_factory.samplerThreadList, &_threadList);
-  EXPECT_EQ(_factory.samplerRumViewContextProvider, &_rumViewContext);
-  EXPECT_EQ(_factory.samplerViewVitalsAccumulator, &_viewVitals);
 }
 
 TEST_F(ProfilingSessionTests, StartedSessionCannotBeStartedAgain) {
@@ -886,7 +814,7 @@ TEST_F(ProfilingSessionTests, MonitorWindowHangsRequiresRunningSession) {
   EXPECT_TRUE(_factory.events.empty());
 }
 
-TEST_F(ProfilingSessionTests, MonitorWindowHangsForwardsProbeAndRumContext) {
+TEST_F(ProfilingSessionTests, MonitorWindowHangsForwardsSessionAndProbe) {
   auto session = CreateFakeSession();
   ASSERT_TRUE(session->Start());
   _factory.events.clear();
@@ -895,7 +823,6 @@ TEST_F(ProfilingSessionTests, MonitorWindowHangsForwardsProbeAndRumContext) {
   EXPECT_EQ(_factory.events, (Events{"CreateDetector", "detector.MonitorWindowHangs"}));
   EXPECT_EQ(_factory.detectorSessionId, _lastSessionId);
   EXPECT_EQ(_factory.detectorProbeMessageId, kFakeProbeMessageId);
-  EXPECT_EQ(_factory.detectorRumViewContextProvider, &_rumViewContext);
 }
 
 TEST_F(ProfilingSessionTests, FailedMonitoringReleasesDetectorAndCanBeRetried) {

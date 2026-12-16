@@ -326,17 +326,12 @@ bool ProfileExporter::InitializeHttpExporter() {
 }
 
 tags ProfileExporter::BuildRumTags(
-    const std::string& applicationId,
-    const std::vector<std::string>& sessionIds,
-    const std::vector<std::string>& viewIds
+    const std::string& applicationId, const std::vector<std::string>& sessionIds
 ) {
   tags result;
   if (!applicationId.empty()) result.emplace_back("rum.application_id", applicationId);
   for (const auto& id : sessionIds) {
     if (!id.empty()) result.emplace_back("rum.session_id", id);
-  }
-  for (const auto& id : viewIds) {
-    if (!id.empty()) result.emplace_back("rum.view_id", id);
   }
   return result;
 }
@@ -351,7 +346,7 @@ dd_win_prof::StandaloneHttpSendResult ProfileExporter::SendHttp(
     tags additionalTags;
     additionalTags.emplace_back("profile_seq", std::to_string(_currentExportId));
     additionalTags.emplace_back("pid", std::to_string(::GetCurrentProcessId()));
-    for (auto& tag : BuildRumTags(rum.applicationId, rum.sessionIds, rum.viewIds))
+    for (auto& tag : BuildRumTags(rum.applicationId, rum.sessionIds))
       additionalTags.push_back(std::move(tag));
     dd_win_prof::StandaloneHttpProfile profile{
         bytes, start, end, rum.recordsJson, &additionalTags
@@ -380,8 +375,6 @@ bool ProfileExporter::InternSampleLabels() {
   next.uiHangTrueLabel.key = next.uiHangFalseLabel.key = key;
   if (String(p, "thread id", next.threadKey) != DDC_PROFILE_OK ||
       String(p, "thread_name", next.nameKey) != DDC_PROFILE_OK ||
-      String(p, "rum.view_id", next.viewKey) != DDC_PROFILE_OK ||
-      String(p, "trace endpoint", next.endpointKey) != DDC_PROFILE_OK ||
       String(p, "hang id", next.hangIdKey) != DDC_PROFILE_OK)
     return false;
   _sampleLabels = next;
@@ -428,12 +421,11 @@ std::optional<ddc_profile_id> ProfileExporter::InternLocation(uint64_t address) 
 
 std::optional<ddc_profile_id> ProfileExporter::CreateLabelSet(
     const std::shared_ptr<ThreadInfo>& thread,
-    const RumViewContext& view,
     UiHangSampleKind uiHangKind,
     uint64_t hangId
 ) {
   auto* p = _aggregator->GetProfile();
-  std::array<ddc_profile_label, 7> labels{};
+  std::array<ddc_profile_label, 5> labels{};
   size_t count = 0;
   auto addOptionalStr = [&](ddc_profile_id key, const std::string& value) {
     const ddc_profile_id id = OptionalString(p, value);
@@ -459,11 +451,6 @@ std::optional<ddc_profile_id> ProfileExporter::CreateLabelSet(
     if (thread->GetThreadName(_threadNameScratch))
       addOptionalStr(_sampleLabels.nameKey, _threadNameScratch);
   }
-  if (!view.view_id.empty()) {
-    addOptionalStr(_sampleLabels.viewKey, view.view_id);
-    if (!view.view_name.empty())
-      addOptionalStr(_sampleLabels.endpointKey, view.view_name);
-  }
   ddc_profile_id id = 0;
   if (ddc_profile_intern_labels(p, labels.data(), count, &id) != DDC_PROFILE_OK)
     return std::nullopt;
@@ -479,10 +466,7 @@ bool ProfileExporter::Add(std::shared_ptr<Sample> const& sample) {
     _locationScratch.push_back(*id);
   }
   auto labels = CreateLabelSet(
-      sample->GetThreadInfo(),
-      sample->GetRumViewContext(),
-      sample->GetUiHangSampleKind(),
-      sample->GetHangId()
+      sample->GetThreadInfo(), sample->GetUiHangSampleKind(), sample->GetHangId()
   );
   if (!labels ||
       !_aggregator->AddSample(
@@ -699,30 +683,23 @@ bool ProfileExporter::FinishExport(
 ProfileExporter::RumExportData ProfileExporter::CollectRumRecords() {
   RumExportData rum;
   if (!_pRumRecordProvider) return rum;
-  _pRumRecordProvider->ConsumeViewRecords(_viewRecordsBuffer);
   _pRumRecordProvider->ConsumeSessionRecords(_sessionRecordsBuffer);
   // A record exists only once the write-once ID is set: read it after draining.
   rum.applicationId = _pRumRecordProvider->GetApplicationId();
-  if (_viewRecordsBuffer.empty() && _sessionRecordsBuffer.empty()) {
+  if (_sessionRecordsBuffer.empty()) {
     return rum;
   }
-  rum.recordsJson =
-      SerializeRumRecordsToJson(_viewRecordsBuffer, _sessionRecordsBuffer);
+  rum.recordsJson = SerializeRumRecordsToJson(_sessionRecordsBuffer);
   rum.sessionIds.reserve(_sessionRecordsBuffer.size());
   for (const auto& record : _sessionRecordsBuffer)
     rum.sessionIds.push_back(record.session_id);
-  rum.viewIds.reserve(_viewRecordsBuffer.size());
-  for (const auto& record : _viewRecordsBuffer) rum.viewIds.push_back(record.view_id);
-  _viewRecordsBuffer.clear();
   _sessionRecordsBuffer.clear();
   return rum;
 }
 
 void ProfileExporter::DiscardRumRecords() {
   if (!_pRumRecordProvider) return;
-  _pRumRecordProvider->ConsumeViewRecords(_viewRecordsBuffer);
   _pRumRecordProvider->ConsumeSessionRecords(_sessionRecordsBuffer);
-  _viewRecordsBuffer.clear();
   _sessionRecordsBuffer.clear();
 }
 
@@ -812,26 +789,11 @@ void ProfileExporter::EscapeJsonString(std::ostream& out, const std::string& s) 
 }
 
 std::string ProfileExporter::SerializeRumRecordsToJson(
-    const std::vector<RumViewRecord>& viewRecords,
     const std::vector<RumSessionRecord>& sessionRecords
 ) {
   std::ostringstream ss;
-  ss << "{\"views\":[";
-  for (size_t i = 0; i < viewRecords.size(); ++i) {
-    if (i > 0) ss << ',';
-    ss << "{\"startClocks\":{\"relative\":0,\"timeStamp\":"
-       << viewRecords[i].timestamp_ms << "},\"duration\":" << viewRecords[i].duration_ms
-       << ",\"viewId\":\"";
-    EscapeJsonString(ss, viewRecords[i].view_id);
-    ss << "\",\"viewName\":\"";
-    EscapeJsonString(ss, viewRecords[i].view_name);
-    ss << "\",\"vitals\":{\"cpuTimeNs\":"
-       << viewRecords[i].vitals_ns[static_cast<size_t>(ViewVitalKind::CpuTime)]
-       << ",\"waitTimeNs\":"
-       << viewRecords[i].vitals_ns[static_cast<size_t>(ViewVitalKind::WaitTime)]
-       << "}}";
-  }
-  ss << "],\"sessions\":[";
+  // Retain the existing envelope for consumers of RUM metadata.
+  ss << "{\"views\":[],\"sessions\":[";
   for (size_t i = 0; i < sessionRecords.size(); ++i) {
     if (i > 0) ss << ',';
     ss << "{\"startClocks\":{\"relative\":0,\"timeStamp\":"

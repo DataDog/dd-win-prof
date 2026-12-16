@@ -93,17 +93,6 @@ DD_WIN_PROF_API bool StartProfiler();
 // made from an SDK callback fail without effect; this one returns without stopping.
 DD_WIN_PROF_API void StopProfiler();
 
-// Enter a named view. Generates a unique view_id internally.
-// Updates per-sample pprof labels: rum.view_id and trace endpoint (viewName).
-// If a view is already active, it is completed first (record produced).
-// Returns false if no session is active (a view requires an app+session).
-DD_WIN_PROF_API bool EnterView(const char* viewName);
-
-// Leave the current view (signals "between views").
-// Completes the active view record. No-op if no view is active.
-// Returns true if a view was active and is now cleared, false if no view was active.
-DD_WIN_PROF_API bool LeaveCurrentView();
-
 // Environment Variables:
 // DD_PROFILING_ENABLED: Controls whether profiler CAN be started
 //   - false/0: Blocks all profiling (security override)

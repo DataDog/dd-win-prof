@@ -80,12 +80,11 @@ class UiHangProfileTest : public ::testing::Test {
     Sample::SetValuesCount(previousValuesCount);
   }
 
-  Sample MakeSample(int64_t timestamp, uint64_t address, const char* view) {
+  Sample MakeSample(int64_t timestamp, uint64_t address) {
     uint64_t frames[] = {address, 0x4567};
     Sample sample(
         std::chrono::nanoseconds(timestamp), thread, frames, std::size(frames)
     );
-    sample.SetRumViewContext({view, view});
     return sample;
   }
 
@@ -99,11 +98,8 @@ class UiHangProfileTest : public ::testing::Test {
   std::shared_ptr<Sample> Ordinary(
       int cycle, bool isCpu, uint64_t id = 0, bool control = false
   ) {
-    auto sample = MakeSample(
-        (id || control ? kDetectionNs + 5000000 : kStartNs) + cycle,
-        0x1234,
-        "ordinary-view"
-    );
+    auto sample =
+        MakeSample((id || control ? kDetectionNs + 5000000 : kStartNs) + cycle, 0x1234);
     sample.SetHangId(id ? kIdBase + id : 0);
     if (isCpu) {
       cpu.Add(std::move(sample), std::chrono::nanoseconds(1000000 * cycle));
@@ -120,9 +116,7 @@ class UiHangProfileTest : public ::testing::Test {
 
   std::shared_ptr<Sample> Endpoint(int cycle, bool detected) {
     auto sample = MakeSample(
-        (detected ? kDetectionNs : kDetectionNs + 1410000000LL * cycle) + cycle,
-        0x2345,
-        "detected-view"
+        (detected ? kDetectionNs : kDetectionNs + 1410000000LL * cycle) + cycle, 0x2345
     );
     hang.Add(
         std::move(sample),
@@ -205,7 +199,6 @@ TEST_F(UiHangProfileTest, ProvidersKeepFullVectorsAndPhaseContextWhenInterleaved
     EXPECT_EQ(detected->GetTimestamp().count(), kDetectionNs + cycle);
     EXPECT_EQ(detected->GetFrames()[0], 0x2345);
     EXPECT_EQ(detected->GetThreadInfo(), thread);
-    EXPECT_EQ(detected->GetRumViewContext().view_id, "detected-view");
     ExpectValues(Ordinary(cycle, false), {0, 0, 2000000 * cycle, 3000000 * cycle, 0});
     auto recovered = Endpoint(cycle, false);
     ExpectValues(recovered, {0, 0, 0, 0, 1410000000LL * cycle});
@@ -216,7 +209,6 @@ TEST_F(UiHangProfileTest, ProvidersKeepFullVectorsAndPhaseContextWhenInterleaved
     );
     EXPECT_EQ(recovered->GetFrames()[0], 0x2345);
     EXPECT_EQ(recovered->GetThreadInfo(), thread);
-    EXPECT_EQ(recovered->GetRumViewContext().view_id, "detected-view");
   }
   std::vector<Sample> empty;
   EXPECT_EQ(hang.MoveSamples(empty), 0u);

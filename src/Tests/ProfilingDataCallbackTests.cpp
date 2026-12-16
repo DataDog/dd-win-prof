@@ -591,9 +591,7 @@ TEST_F(
   CallbackContext context;
   ASSERT_TRUE(SetupProfilingDataCallback(RejectRegistrationCallback, &context));
   RumSessionContext session{"app-1", "session-1"};
-  RumViewValues view{"view-1", "HomePage"};
   ASSERT_TRUE(SetRumSession(&session));
-  ASSERT_TRUE(SetRumView(&view));
   ASSERT_TRUE(SetRumSession(nullptr));
   const auto beforeStartMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::system_clock::now().time_since_epoch()
@@ -620,11 +618,8 @@ TEST_F(
   EXPECT_GE(data.startUnixTimeMs, beforeStartMs);
   EXPECT_LE(data.startUnixTimeMs, data.endUnixTimeMs);
   EXPECT_LE(data.endUnixTimeMs, afterStopMs);
-  std::vector<RumViewRecord> remainingViews;
   std::vector<RumSessionRecord> remainingSessions;
-  profiler->ConsumeViewRecords(remainingViews);
   profiler->ConsumeSessionRecords(remainingSessions);
-  EXPECT_TRUE(remainingViews.empty());
   EXPECT_TRUE(remainingSessions.empty());
   EXPECT_TRUE(SetupProfilingDataCallback(nullptr, nullptr));
 }
@@ -649,20 +644,15 @@ TEST_F(ProfilingDataCallbackTests, CallbackDiscardsRumRecordsWithoutMetadataFile
   ASSERT_TRUE(exporter.Initialize());
   for (int cycle = 0; cycle < 2; ++cycle) {
     RumSessionContext session{"app-1", "session-1"};
-    RumViewValues view{"view-1", "HomePage"};
     ASSERT_TRUE(SetRumSession(&session));
-    ASSERT_TRUE(SetRumView(&view));
     ASSERT_TRUE(SetRumSession(nullptr));
     if (cycle == 0) {
       ASSERT_TRUE(exporter.Export());
     } else {
       ASSERT_EQ(exporter.ExportFinal(), FinalExportStatus::Delivered);
     }
-    std::vector<RumViewRecord> remainingViews;
     std::vector<RumSessionRecord> remainingSessions;
-    profiler->ConsumeViewRecords(remainingViews);
     profiler->ConsumeSessionRecords(remainingSessions);
-    EXPECT_TRUE(remainingViews.empty());
     EXPECT_TRUE(remainingSessions.empty());
   }
   EXPECT_EQ(context.calls, 2);
@@ -697,9 +687,7 @@ TEST_F(ProfilingDataCallbackTests, EncodingErrorsReturnCodesAndNextExportRecover
     );
     ASSERT_TRUE(exporter.Initialize());
     RumSessionContext session{"app-1", "session-1"};
-    RumViewValues view{"view-1", "HomePage"};
     ASSERT_TRUE(SetRumSession(&session));
-    ASSERT_TRUE(SetRumView(&view));
     ASSERT_TRUE(SetRumSession(nullptr));
     EXPECT_FALSE(exporter.Export());
     EXPECT_EQ(encodingFailure.serializeCalls, 1);
@@ -714,11 +702,8 @@ TEST_F(ProfilingDataCallbackTests, EncodingErrorsReturnCodesAndNextExportRecover
     EXPECT_TRUE(context.results.front().reservedBytesAreZero);
     const char* explanation = GetProfilingErrorMessage(context.results.front().result);
     EXPECT_STRNE(explanation, "Unknown profiling error");
-    std::vector<RumViewRecord> remainingViews;
     std::vector<RumSessionRecord> remainingSessions;
-    profiler->ConsumeViewRecords(remainingViews);
     profiler->ConsumeSessionRecords(remainingSessions);
-    EXPECT_TRUE(remainingViews.empty());
     EXPECT_TRUE(remainingSessions.empty());
     EXPECT_TRUE(exporter.Export());
     ASSERT_EQ(context.results.size(), 2u);
@@ -1222,8 +1207,23 @@ TEST_F(ProfilingDataCallbackTests, SamplesWithLabelsSurviveStringClearBoundary) 
   auto threadInfo = std::make_shared<ThreadInfo>(::GetCurrentThreadId(), threadHandle);
   uint64_t frames[] = {0x1000, 0x2000};
 
-  // Record non-empty samples with thread, RUM, and UI-hang labels across the
-  // 10-reset string-clear boundary (cycles 1..11).
+  // Cache a thread name so all five label keys cross the string-clear boundary.
+  {
+    PWSTR original = nullptr;
+    ASSERT_TRUE(SUCCEEDED(GetThreadDescription(threadHandle, &original)));
+    struct RestoreDescription {
+      HANDLE thread;
+      PWSTR description;
+      ~RestoreDescription() {
+        EXPECT_TRUE(SUCCEEDED(SetThreadDescription(thread, description)));
+        LocalFree(description);
+      }
+    } restoreDescription{threadHandle, original};
+    ASSERT_TRUE(SUCCEEDED(SetThreadDescription(threadHandle, L"ResetFixture")));
+    std::string name;
+    ASSERT_TRUE(threadInfo->GetThreadName(name));
+    EXPECT_EQ(name, "ResetFixture");
+  }
   for (int cycle = 1; cycle <= 11; ++cycle) {
     SCOPED_TRACE(cycle);
     auto sample = std::make_shared<Sample>(
@@ -1234,7 +1234,7 @@ TEST_F(ProfilingDataCallbackTests, SamplesWithLabelsSurviveStringClearBoundary) 
     );
     sample->AddValue(1000000 * cycle, 0);
     sample->AddValue(1, 1);
-    sample->SetRumViewContext({"view-" + std::to_string(cycle), "View"});
+    sample->SetHangId(cycle);
     sample->SetUiHangSampleKind(
         cycle % 2 == 0 ? UiHangSampleKind::Detected : UiHangSampleKind::Recovered
     );
@@ -1247,9 +1247,14 @@ TEST_F(ProfilingDataCallbackTests, SamplesWithLabelsSurviveStringClearBoundary) 
   }
   exporter.Cleanup();
   ASSERT_EQ(context.results.size(), 11u);
+  const auto prefix = "reset-" + std::to_string(GetCurrentProcessId()) + "-" +
+                      std::to_string(GetCurrentThreadId()) + "-";
   for (size_t i = 0; i < context.results.size(); ++i) {
     EXPECT_EQ(context.results[i].result, 0u);
     EXPECT_GT(context.results[i].pprof.size(), 4u);
     EXPECT_EQ(context.results[i].isLast, i == 10u);
+    WriteTestProfile(
+        prefix + std::to_string(i + 1) + ".pprof", context.results[i].pprof
+    );
   }
 }

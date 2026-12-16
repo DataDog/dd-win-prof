@@ -89,24 +89,14 @@ constinit Win32UiHangDetectorRuntime g_win32Runtime;
 }  // namespace
 
 UiHangDetector::UiHangDetector(
-    uint64_t sessionId,
-    UINT hangProbeMessageId,
-    UiHangProvider* pHangProvider,
-    IRumViewContextProvider* pRumViewContextProvider
+    uint64_t sessionId, UINT hangProbeMessageId, UiHangProvider* pHangProvider
 )
-    : UiHangDetector(
-          sessionId,
-          hangProbeMessageId,
-          pHangProvider,
-          pRumViewContextProvider,
-          g_win32Runtime
-      ) {}
+    : UiHangDetector(sessionId, hangProbeMessageId, pHangProvider, g_win32Runtime) {}
 
 UiHangDetector::UiHangDetector(
     uint64_t sessionId,
     UINT hangProbeMessageId,
     UiHangProvider* pHangProvider,
-    IRumViewContextProvider* pRumViewContextProvider,
     IUiHangDetectorRuntime& runtime
 )
     : _runtime(runtime),
@@ -114,7 +104,6 @@ UiHangDetector::UiHangDetector(
       _hangProbeMessageId(hangProbeMessageId),
       _hWnd(nullptr),
       _pHangProvider(pHangProvider),
-      _pRumViewContextProvider(pRumViewContextProvider),
       _isHookInstalled(false),
       _stopEvent(nullptr),
       _pWatchdogThread(nullptr),
@@ -157,11 +146,6 @@ bool UiHangDetector::MonitorWindowHangs(HWND hWnd, ThreadList* pThreadList) noex
 
   if (_pHangProvider == nullptr) {
     Log::Debug("Null UiHangProvider passed to UiHangDetector.");
-    return false;
-  }
-
-  if (_pRumViewContextProvider == nullptr) {
-    Log::Debug("Null IRumViewContextProvider passed to UiHangDetector.");
     return false;
   }
 
@@ -342,16 +326,14 @@ void UiHangDetector::Stop() noexcept {
   _isStopped = true;
   Deactivate();
 
-  // the providers belong to the profiling session that is ending
+  // the provider belongs to the profiling session that is ending
   _pHangProvider = nullptr;
-  _pRumViewContextProvider = nullptr;
 }
 
 void UiHangDetector::ClearHang() {
   _pThreadInfo->SetCurrentHangId(0);
   _currentHangId = 0;
   _hangFrameCount = 0;
-  _hangView = {};
 }
 
 bool IUiHangDetectorRuntime::CaptureThreadStack(
@@ -373,7 +355,7 @@ bool IUiHangDetectorRuntime::CaptureThreadStack(
   return captured;
 }
 
-bool UiHangDetector::CaptureHangContext() {
+bool UiHangDetector::CaptureHangStack() {
   bool isTruncated = false;
   uint16_t framesCount = MaxFrameCount;
   if (!_runtime.CaptureThreadStack(
@@ -389,9 +371,6 @@ bool UiHangDetector::CaptureHangContext() {
   }
 
   _hangFrameCount = framesCount;
-  if (!_pRumViewContextProvider->GetCurrentViewContext(_hangView)) {
-    _hangView = {};
-  }
   return true;
 }
 
@@ -400,14 +379,13 @@ void UiHangDetector::AddHangSample(
     std::chrono::nanoseconds timestamp,
     std::chrono::nanoseconds duration
 ) {
-  // Normally both endpoints use the start context. If capture failed at detection,
+  // Normally both endpoints use the detection stack. If capture failed at detection,
   // recovery gets one fresh attempt, still using the same hang ID.
-  if (_hangFrameCount == 0 && !CaptureHangContext()) {
+  if (_hangFrameCount == 0 && !CaptureHangStack()) {
     Log::Debug("UI hang ", startHang ? "start" : "end", " stack capture failed");
     return;
   }
   Sample sample(timestamp, _pThreadInfo, _hangStartCallstack.data(), _hangFrameCount);
-  sample.SetRumViewContext(RumViewContext(_hangView));
   _pHangProvider->Add(std::move(sample), duration, startHang, _currentHangId);
 
   Log::Debug(
@@ -417,8 +395,6 @@ void UiHangDetector::AddHangSample(
       duration.count() / 1000000,
       " ms"
   );
-
-  // TODO: figure out if we want to add a Hang count RUM vital
 }
 
 // Run on the monitored window's thread, called from the message hook

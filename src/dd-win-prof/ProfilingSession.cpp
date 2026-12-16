@@ -70,29 +70,19 @@ class DefaultComponentFactory final : public ISessionComponentFactory {
       Configuration* pConfiguration,
       ThreadList* pThreadList,
       CpuTimeProvider* pCpuTimeProvider,
-      WallTimeProvider* pWallTimeProvider,
-      IRumViewContextProvider* pRumViewContextProvider,
-      IViewVitalsAccumulator* pViewVitalsAccumulator
+      WallTimeProvider* pWallTimeProvider
   ) override {
     return std::make_unique<StackSamplerLoop>(
-        pConfiguration,
-        pThreadList,
-        pCpuTimeProvider,
-        pWallTimeProvider,
-        pRumViewContextProvider,
-        pViewVitalsAccumulator
+        pConfiguration, pThreadList, pCpuTimeProvider, pWallTimeProvider
     );
   }
 
   // the hook is thread-specific, so no DLL hMod
   std::unique_ptr<IUiHangDetector> CreateUiHangDetector(
-      uint64_t sessionId,
-      UINT hangProbeMessageId,
-      UiHangProvider* pHangProvider,
-      IRumViewContextProvider* pRumViewContextProvider
+      uint64_t sessionId, UINT hangProbeMessageId, UiHangProvider* pHangProvider
   ) override {
     return std::make_unique<UiHangDetector>(
-        sessionId, hangProbeMessageId, pHangProvider, pRumViewContextProvider
+        sessionId, hangProbeMessageId, pHangProvider
     );
   }
 };
@@ -189,9 +179,7 @@ bool ProfilingSession::Prepare() {
       &_configuration,
       _services.threadList,
       _pCpuTimeProvider.get(),
-      _pWallTimeProvider.get(),
-      _services.rumViewContextProvider,
-      _services.viewVitalsAccumulator
+      _pWallTimeProvider.get()
   );
   return true;
 }
@@ -212,9 +200,8 @@ bool ProfilingSession::MonitorWindowHangs(HWND hWnd, UINT hangProbeMessageId) {
     return false;
   }
 
-  auto pUiHangDetector = _factory.CreateUiHangDetector(
-      _id, hangProbeMessageId, _pUiHangProvider.get(), _services.rumViewContextProvider
-  );
+  auto pUiHangDetector =
+      _factory.CreateUiHangDetector(_id, hangProbeMessageId, _pUiHangProvider.get());
   if (!pUiHangDetector->MonitorWindowHangs(hWnd, _services.threadList)) {
     return false;
   }

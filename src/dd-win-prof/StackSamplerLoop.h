@@ -10,7 +10,6 @@
 #include "Configuration.h"
 #include "CpuTimeProvider.h"
 #include "ProfilingConstants.h"
-#include "RumContext.h"
 #include "ScopedHandle.h"
 #include "StackFrameCollector.h"
 #include "ThreadList.h"
@@ -36,9 +35,7 @@ class StackSamplerLoop : public IStackSamplerLoop {
       Configuration* pConfiguration,
       ThreadList* pThreadList,
       CpuTimeProvider* pCpuTimeProvider,
-      WallTimeProvider* pWallTimeProvider,
-      IRumViewContextProvider* pRumViewContextProvider = nullptr,
-      IViewVitalsAccumulator* pViewVitalsAccumulator = nullptr
+      WallTimeProvider* pWallTimeProvider
   );
   ~StackSamplerLoop() override;
 
@@ -103,6 +100,4 @@ class StackSamplerLoop : public IStackSamplerLoop {
   StackFrameCollector _stackFrameCollector;
   CpuTimeProvider* _pCpuTimeProvider;
   WallTimeProvider* _pWallTimeProvider;
-  IRumViewContextProvider* _pRumViewContextProvider;
-  IViewVitalsAccumulator* _pViewVitalsAccumulator;
 };

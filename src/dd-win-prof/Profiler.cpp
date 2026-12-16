@@ -4,7 +4,6 @@
 
 #include "Profiler.h"
 
-#include <random>
 #include <type_traits>
 
 #include "Log.h"
@@ -150,7 +149,7 @@ bool Profiler::StartProfiling() {
       *configuration,
       callbackRegistration.callback,
       callbackRegistration.userData,
-      ProfilingSession::ProcessServices{_pThreadList.get(), this, this, this}
+      ProfilingSession::ProcessServices{_pThreadList.get(), this}
   );
   if (!session->Start()) {
     return false;
@@ -242,26 +241,6 @@ void Profiler::RemoveCurrentThread() {
   _pThreadList->RemoveThread(tid);
 }
 
-static std::string GenerateUuidV4() {
-  static thread_local std::mt19937 rng(std::random_device{}());
-  std::uniform_int_distribution<uint32_t> dist(0, 0xFFFFFFFF);
-
-  auto r = [&]() { return dist(rng); };
-  char buf[37];
-  std::snprintf(
-      buf,
-      sizeof(buf),
-      "%08x-%04x-%04x-%04x-%04x%08x",
-      r(),
-      r() & 0xFFFF,
-      (r() & 0x0FFF) | 0x4000,
-      (r() & 0x3FFF) | 0x8000,
-      r() & 0xFFFF,
-      r()
-  );
-  return buf;
-}
-
 void Profiler::CompleteCurrentSession() {
   if (_currentSessionId.empty()) {
     return;
@@ -281,7 +260,6 @@ bool Profiler::SetRumSession(const RumSessionContext* pContext) {
   if (pContext == nullptr) {
     std::unique_lock lock(_rumContextMutex);
     CompleteCurrentSession();
-    CompleteCurrentView();
     return true;
   }
 
@@ -322,95 +300,9 @@ bool Profiler::SetRumSession(const RumSessionContext* pContext) {
   return true;
 }
 
-void Profiler::CompleteCurrentView() {
-  if (_currentRumView.view_id.empty()) {
-    return;
-  }
-
-  auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                   std::chrono::system_clock::now().time_since_epoch()
-  )
-                   .count();
-
-  RumViewRecord rec;
-  rec.timestamp_ms = _pendingViewStartMs;
-  rec.duration_ms = nowMs - _pendingViewStartMs;
-  rec.view_id = std::move(_currentRumView.view_id);
-  rec.view_name = std::move(_currentRumView.view_name);
-  for (size_t i = 0; i < MaxViewVitalKind; ++i)
-    rec.vitals_ns[i] = _pendingVitalsNs[i].exchange(0, std::memory_order_relaxed);
-  _completedViewRecords.push_back(std::move(rec));
-
-  _currentRumView.view_id.clear();
-  _currentRumView.view_name.clear();
-}
-
-bool Profiler::SetRumView(const RumViewValues* pContext) {
-  std::unique_lock lock(_rumContextMutex);
-
-  if (_currentSessionId.empty()) {
-    return false;
-  }
-
-  CompleteCurrentView();
-
-  bool hasViewId = pContext != nullptr && pContext->view_id != nullptr &&
-                   pContext->view_id[0] != '\0';
-
-  if (!hasViewId) {
-    return true;
-  }
-
-  _currentRumView.view_id = pContext->view_id;
-  _currentRumView.view_name =
-      (pContext->view_name != nullptr) ? pContext->view_name : "";
-
-  _pendingViewStartMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::system_clock::now().time_since_epoch()
-  )
-                            .count();
-
-  for (auto& a : _pendingVitalsNs) a.store(0, std::memory_order_relaxed);
-
-  return true;
-}
-
-bool Profiler::EnterView(const char* viewName) {
-  std::string viewId = GenerateUuidV4();
-  RumViewValues vals = {};
-  vals.view_id = viewId.c_str();
-  vals.view_name = viewName;
-  return SetRumView(&vals);
-}
-
-bool Profiler::LeaveCurrentView() {
-  std::unique_lock lock(_rumContextMutex);
-
-  if (_currentRumView.view_id.empty()) {
-    return false;
-  }
-
-  CompleteCurrentView();
-  return true;
-}
-
-bool Profiler::GetCurrentViewContext(RumViewContext& context) const {
-  std::shared_lock lock(_rumContextMutex);
-  if (_currentRumView.view_id.empty()) {
-    return false;
-  }
-  context = _currentRumView;
-  return true;
-}
-
 std::string Profiler::GetApplicationId() const {
   std::shared_lock lock(_rumContextMutex);
   return _rumApplicationId;
-}
-
-void Profiler::ConsumeViewRecords(std::vector<RumViewRecord>& records) {
-  std::unique_lock lock(_rumContextMutex);
-  _completedViewRecords.swap(records);
 }
 
 void Profiler::ConsumeSessionRecords(std::vector<RumSessionRecord>& records) {
@@ -421,12 +313,4 @@ void Profiler::ConsumeSessionRecords(std::vector<RumSessionRecord>& records) {
 std::string Profiler::GetCurrentSessionId() const {
   std::shared_lock lock(_rumContextMutex);
   return _currentSessionId;
-}
-
-bool Profiler::AccumulateViewVitals(ViewVitalKind kind, int64_t valueNs) {
-  auto idx = static_cast<size_t>(kind);
-  if (idx >= MaxViewVitalKind) return false;
-
-  _pendingVitalsNs[idx].fetch_add(valueNs, std::memory_order_relaxed);
-  return true;
 }

@@ -87,9 +87,12 @@ constexpr UINT kRecoveryGapMs = 500;
 constexpr UINT kWarmupMs = 1000;
 
 constexpr const char* kLifecycleApplicationId = "00000000-0000-4000-8000-000000000001";
-constexpr const char* kLifecycleRumSessionId = "00000000-0000-4000-8000-000000000002";
-constexpr const char* kLifecycleFirstView = "ProfilerSession1";
-constexpr const char* kLifecycleSecondView = "ProfilerSession2";
+constexpr RumSessionContext kFirstRumSession{
+    kLifecycleApplicationId, "00000000-0000-4000-8000-000000000002"
+};
+constexpr RumSessionContext kSecondRumSession{
+    kLifecycleApplicationId, "00000000-0000-4000-8000-000000000003"
+};
 
 HWND g_editInterval = nullptr;
 HWND g_btnSleep = nullptr;
@@ -363,7 +366,7 @@ DWORD WINAPI AutomationProc(LPVOID param) {
   runRequestedHangs();
 
   if (g_testProfilerLifecycle) {
-    if (!LeaveCurrentView()) {
+    if (!SetRumSession(nullptr)) {
       g_exitCode = 12;
       ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
       return 0;
@@ -399,7 +402,7 @@ DWORD WINAPI AutomationProc(LPVOID param) {
       return 0;
     }
 
-    if (!EnterView(kLifecycleSecondView)) {
+    if (!SetRumSession(&kSecondRumSession)) {
       g_exitCode = 17;
       ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
       return 0;
@@ -409,7 +412,7 @@ DWORD WINAPI AutomationProc(LPVOID param) {
     ::Sleep(kWarmupMs);
     runRequestedHangs();
 
-    if (!LeaveCurrentView() || !SetRumSession(nullptr)) {
+    if (!SetRumSession(nullptr)) {
       g_exitCode = 18;
       ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
       return 0;
@@ -608,11 +611,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
           return 0;
         }
 
-        RumSessionContext rumSession{
-            .application_id = kLifecycleApplicationId,
-            .session_id = kLifecycleRumSessionId
-        };
-        if (!SetRumSession(&rumSession)) {
+        if (!SetRumSession(&kFirstRumSession)) {
           g_exitCode = 20;
           ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
           return 0;
@@ -627,11 +626,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             g_exitCode = 21;
           } else {
             monitoring = MonitorWindowHangs(hwnd);
-            if (monitoring && g_testProfilerLifecycle &&
-                !EnterView(kLifecycleFirstView)) {
-              g_exitCode = 22;
-              monitoring = false;
-            }
           }
         }
       }

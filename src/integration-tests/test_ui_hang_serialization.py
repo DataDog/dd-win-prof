@@ -13,6 +13,7 @@ class UiHangSerializationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.profiles = exported_profiles(
+            "ProfilingDataCallbackTests.SamplesWithLabelsSurviveStringClearBoundary:"
             "UiHangProfileTest.CallbackKeepsWaitAndHangCustomSlotsAcrossTwoFlushes:"
             "UiHangProfileTest.HttpKeepsWaitAndHangCustomSlotsAcrossTwoFlushes:"
             "UiHangProfileTest.PartialEndpointsAcrossFlushesDoNotInventDurations:"
@@ -40,6 +41,9 @@ class UiHangSerializationTests(unittest.TestCase):
             ("", ""),
         )
         labels = [entry["labels"] for entry in extract_labels(profile)]
+        for entry in labels:
+            self.assertNotIn("rum.view_id", entry)
+            self.assertNotIn("trace endpoint", entry)
         identities = {(entry["process_id"], entry["thread id"]) for entry in labels}
         self.assertEqual(len(identities), 1)
         self.assertTrue(
@@ -54,19 +58,15 @@ class UiHangSerializationTests(unittest.TestCase):
         self.assertEqual(list(sample.value), values)
         self.assertEqual(labels.get("UIHang"), phase)
         timestamp = 1_700_000_000_000_000_000 + cycle
-        view = "ordinary-view"
         if phase is not None:
             self.assertIs(type(labels["hang id"]), int)
             self.assertEqual(labels["hang id"], ID_BASE + cycle)
             timestamp += 100_000_000
             if phase == "false":
                 timestamp += 1_410_000_000 * cycle
-            view = "detected-view"
         else:
             self.assertNotIn("hang id", labels)
         self.assertEqual(labels["end_timestamp_ns"], timestamp)
-        self.assertEqual(labels["rum.view_id"], view)
-        self.assertEqual(labels["trace endpoint"], view)
 
     def check_cycles(self, mode):
         for cycle in (1, 2):
@@ -104,6 +104,25 @@ class UiHangSerializationTests(unittest.TestCase):
     def test_callback_values_survive_two_flushes(self):
         self.check_cycles("hang")
 
+    def test_callback_labels_survive_string_clear_after_tenth_export(self):
+        # The fixture records the actual process and thread IDs in each filename.
+        names = [name for name in self.profiles if name.startswith("reset-")]
+        self.assertEqual(len(names), 11)
+        _, pid, tid, _ = names[0].split("-")
+        for cycle in range(1, 12):
+            with self.subTest(cycle=cycle):
+                profile = self.profiles[f"reset-{pid}-{tid}-{cycle}"]
+                self.assertEqual(len(profile.sample), 1)
+                labels = extract_labels(profile)[0]["labels"]
+                self.assertEqual(labels["process_id"], pid)
+                self.assertEqual(labels["thread id"], int(tid))
+                self.assertEqual(labels["thread_name"], "ResetFixture")
+                self.assertEqual(labels["UIHang"], "true" if cycle % 2 == 0 else "false")
+                self.assertIs(type(labels["hang id"]), int)
+                self.assertEqual(labels["hang id"], cycle)
+                self.assertNotIn("rum.view_id", labels)
+                self.assertNotIn("trace endpoint", labels)
+
     def test_http_values_survive_two_flushes(self):
         if "http-1" not in self.profiles:
             self.skipTest("Standalone HTTP exporter is disabled")
@@ -132,8 +151,6 @@ class UiHangSerializationTests(unittest.TestCase):
                             total += sample.value[4]
                             if "UIHang" not in labels:
                                 self.assertEqual(labels["end_timestamp_ns"], 1_700_000_000_105_000_000 + i)
-                                self.assertEqual(labels["rum.view_id"], "ordinary-view")
-                                self.assertEqual(labels["trace endpoint"], "ordinary-view")
                                 ordinary.append(list(sample.value))
                                 continue
                             phase = labels["UIHang"]
@@ -154,6 +171,8 @@ class UiHangSerializationTests(unittest.TestCase):
         kinds = {101: [], 102: [], 103: []}
         for sample, entry in zip(profile.sample, extract_labels(profile)):
             labels = entry["labels"]
+            self.assertNotIn("rum.view_id", labels)
+            self.assertNotIn("trace endpoint", labels)
             tid = labels["thread id"]
             if tid == 103:
                 self.assertNotIn("hang id", labels)

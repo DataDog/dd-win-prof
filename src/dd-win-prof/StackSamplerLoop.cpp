@@ -16,9 +16,7 @@ StackSamplerLoop::StackSamplerLoop(
     Configuration* pConfiguration,
     ThreadList* pThreadList,
     CpuTimeProvider* pCpuTimeProvider,
-    WallTimeProvider* pWallTimeProvider,
-    IRumViewContextProvider* pRumViewContextProvider,
-    IViewVitalsAccumulator* pViewVitalsAccumulator
+    WallTimeProvider* pWallTimeProvider
 )
     : _samplingPeriod(pConfiguration->CpuWallTimeSamplingPeriod()),
       _cpuThreadsThreshold(pConfiguration->CpuThreadsThreshold()),
@@ -28,8 +26,6 @@ StackSamplerLoop::StackSamplerLoop(
       _pThreadList(pThreadList),
       _pCpuTimeProvider(pCpuTimeProvider),
       _pWallTimeProvider(pWallTimeProvider),
-      _pRumViewContextProvider(pRumViewContextProvider),
-      _pViewVitalsAccumulator(pViewVitalsAccumulator),
       _iteratorCpuTime(0),
       _iteratorWallTime(0),
       _pLoopThread(nullptr) {
@@ -328,27 +324,11 @@ void StackSamplerLoop::CollectOneThreadSample(
       frames[framesCount - 1] = 0;
     }
 
-    // Snapshot the current RUM view context (shared-lock, fast copy)
-    RumViewContext rumView;
-    bool hasRumView = false;
-    if (_pRumViewContextProvider != nullptr) {
-      hasRumView = _pRumViewContextProvider->GetCurrentViewContext(rumView);
-    }
-
     // create a sample
     Sample sample(thisSampleTimestamp, pThreadInfo, frames, framesCount);
     sample.SetHangId(hangId);
-    if (hasRumView) {
-      sample.SetRumViewContext(std::move(rumView));
-    }
     if (profilingType == PROFILING_TYPE::CpuTime) {
       _pCpuTimeProvider->Add(std::move(sample), duration);
-
-      if (hasRumView && _pViewVitalsAccumulator != nullptr) {
-        _pViewVitalsAccumulator->AccumulateViewVitals(
-            ViewVitalKind::CpuTime, duration.count()
-        );
-      }
     } else if (profilingType == PROFILING_TYPE::WallTime) {
       std::chrono::nanoseconds waitDuration = 0ns;
 
@@ -362,12 +342,6 @@ void StackSamplerLoop::CollectOneThreadSample(
       }
 
       _pWallTimeProvider->Add(std::move(sample), duration, waitDuration, waitingReason);
-
-      if (hasRumView && _pViewVitalsAccumulator != nullptr) {
-        _pViewVitalsAccumulator->AccumulateViewVitals(
-            ViewVitalKind::WaitTime, waitDuration.count()
-        );
-      }
     } else {
       // should neven happen
     }

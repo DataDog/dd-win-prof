@@ -60,6 +60,15 @@ CaptureProfile(const ProfilingData* data, void* user_data) {
 }
 
 int main(void) {
+  HMODULE profiler = GetModuleHandleW(L"dd-win-prof.dll");
+  if (profiler == NULL || GetProcAddress(profiler, "EnterView") != NULL ||
+      GetProcAddress(profiler, "LeaveCurrentView") != NULL ||
+      GetProcAddress(profiler, "SetRumView") != NULL ||
+      GetProcAddress(profiler, "SetRumSession") == NULL) {
+    fprintf(stderr, "Unexpected RUM exports in the profiler DLL\n");
+    return 1;
+  }
+
   CallbackContext context = {0};
   ProfilerConfig config = {0};
   int success = 0;

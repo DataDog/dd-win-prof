@@ -16,9 +16,7 @@
 // and started flag, the committed configuration and callback registration, ThreadList
 // and its ThreadInfo objects, the RUM state, the UI probe message ID, the session ID
 // generation, and at most one running ProfilingSession, which owns every run component.
-class Profiler : public IRumViewContextProvider,
-                 public IRumRecordProvider,
-                 public IViewVitalsAccumulator {
+class Profiler : public IRumRecordProvider {
  public:
   Profiler();
   virtual ~Profiler();
@@ -42,22 +40,12 @@ class Profiler : public IRumViewContextProvider,
   size_t GetThreadCount() const { return _pThreadList ? _pThreadList->Count() : 0; }
 
   // RUM context management (called from the C API, thread-safe)
-  bool EnterView(const char* viewName);
-  bool LeaveCurrentView();
   bool SetRumSession(const RumSessionContext* pContext);
-  bool SetRumView(const RumViewValues* pContext);
-
-  // IRumViewContextProvider implementation
-  bool GetCurrentViewContext(RumViewContext& context) const override;
 
   // IRumRecordProvider implementation
   std::string GetApplicationId() const override;
-  void ConsumeViewRecords(std::vector<RumViewRecord>& records) override;
   void ConsumeSessionRecords(std::vector<RumSessionRecord>& records) override;
   std::string GetCurrentSessionId() const override;
-
-  // IViewVitalsAccumulator implementation (lock-free, called from sampler hot path)
-  bool AccumulateViewVitals(ViewVitalKind kind, int64_t valueNs) override;
 
  public:
   static Configuration* GetConfiguration() { return _pConfiguration.get(); }
@@ -82,24 +70,13 @@ class Profiler : public IRumViewContextProvider,
   static std::unique_ptr<Configuration> _pConfiguration;
 
   // Process-scoped RUM state. Declared before the session so that it is destroyed
-  // after it: exporters and the sampler read it until they are gone.
+  // after it: exporters read it until they are gone.
   // _rumContextMutex is a leaf lock: while holding it, code touches only the RUM
   // state, never a run-owned object or another lock. Exporters take it through
   // IRumRecordProvider under the collector's export lock.
   mutable std::shared_mutex _rumContextMutex;
-  RumViewContext _currentRumView;
 
-  void CompleteCurrentView();     // caller must hold _rumContextMutex exclusive
   void CompleteCurrentSession();  // caller must hold _rumContextMutex exclusive
-
-  // RUM view timeline recording (protected by _rumContextMutex)
-  std::vector<RumViewRecord> _completedViewRecords;
-  int64_t _pendingViewStartMs{0};
-
-  // Per-view vitals accumulators indexed by ViewVitalKind.
-  // Written lock-free from the sampler thread (fetch_add with relaxed ordering),
-  // read and reset under _rumContextMutex exclusive lock on view completion.
-  std::array<std::atomic<int64_t>, MaxViewVitalKind> _pendingVitalsNs{};
 
   // RUM session tracking (protected by _rumContextMutex)
   std::string _currentSessionId;
