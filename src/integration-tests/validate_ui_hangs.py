@@ -14,9 +14,10 @@ For a directory of .pprof files captured from a single hang kind
   * ordinary samples carry zero ui-hang-time;
   * detected precedes recovered in time;
   * in lifecycle mode, each run has a complete pair and hang IDs increase;
-  * no ordinary wait sample (no UIHang label, wait-time > 0) overlaps the
-    interior of a detected hang interval -- i.e. the profiler suppresses
-    ordinary wait accounting while a hang is in progress;
+  * labeled ordinary samples stay inside their hang interval, carry zero
+    ui-hang-time, and keep observed wait-time on wall samples;
+  * for sleep and wait kinds, positive labeled wait-time is attributed during
+    each hang;
   * ordinary wall-time samples cover at least 90% of each hang interval after
     allowing for one effective per-thread sampling interval at each boundary;
   * for the cpu kind, positive cpu-time is attributed during each hang.
@@ -200,8 +201,10 @@ def check_labeled_sample(sample, start, end, grace_ns):
     if (ts is None or ts < start.timestamp_ns - grace_ns
             or (end and ts > end.timestamp_ns + grace_ns)):
         raise ValidationError(f"labeled sample outside its hang interval: {_describe(sample)}")
-    if sample.values["wait-time"] or sample.values["ui-hang-time"]:
-        raise ValidationError(f"labeled ordinary sample charges wait/hang time: {_describe(sample)}")
+    if sample.values["ui-hang-time"]:
+        raise ValidationError(f"labeled ordinary sample charges hang time: {_describe(sample)}")
+    if sample.values["wait-time"] and sample.values["wall-time"] <= 0:
+        raise ValidationError(f"labeled non-wall sample charges wait time: {_describe(sample)}")
 
 
 def validate(
@@ -333,8 +336,7 @@ def validate(
             "total_duration_ns": total_ns,
         })
 
-    # -- No ordinary wait accounting during a detected hang -------------------
-    # An ordinary wait sample's interval is [end_timestamp - wait-time, end_timestamp].
+    # -- Labeled ordinary samples and wait accounting during hangs ------------
     # Allow two sampling periods of slack at each boundary to absorb cross-thread
     # timestamp ordering between the sampler and the hang watchdog.
     grace_ns = 2 * sampling_ms * 1_000_000
@@ -357,24 +359,10 @@ def validate(
     ]
     if not ordinary_waits:
         raise ValidationError(
-            "found no ordinary wait samples on UIApp_Main; the no-overlap check "
-            "would be vacuous (expected pre/post-hang wait samples)"
+            "found no ordinary wait samples on UIApp_Main (expected wait samples)"
         )
 
-    for wait in ordinary_waits:
-        wait_start = wait.timestamp_ns - wait.values["wait-time"]
-        for detected, recovered in pairs:
-            if wait.labels["thread id"] != detected.labels["thread id"]:
-                continue
-            protected_start = detected.timestamp_ns + grace_ns
-            protected_end = recovered.timestamp_ns - grace_ns
-            if wait_start < protected_end and wait.timestamp_ns > protected_start:
-                raise ValidationError(
-                    "ordinary wait sample overlaps a detected hang interval "
-                    f"[{protected_start}, {protected_end}]: {_describe(wait)}"
-                )
-
-    # -- Wall-time coverage during hangs --------------------------------------
+    # -- Wall-time and wait-time coverage during hangs ------------------------
     # Samples are attributed to their end timestamp. The samples crossing the
     # hang boundaries may therefore end just outside the interval. Allow one
     # effective per-thread sampling interval at each boundary, accounting for
@@ -398,7 +386,21 @@ def validate(
             and s.timestamp_ns is not None
             and detected.timestamp_ns < s.timestamp_ns < recovered.timestamp_ns
         )
+        wait_ns = sum(
+            s.values.get("wait-time", 0)
+            for s in ui_samples
+            if s.label("UIHang") is None
+            and s.labels.get("hang id") == detected.labels["hang id"]
+            and s.timestamp_ns is not None
+            and detected.timestamp_ns < s.timestamp_ns < recovered.timestamp_ns
+        )
         evidence["ordinary_wall_ns"] = walltime_ns
+        evidence["ordinary_wait_ns"] = wait_ns
+        if kind in ("sleep", "wait") and wait_ns <= 0:
+            raise ValidationError(
+                f"no labeled wait-time attributed during {kind} hang interval "
+                f"[{detected.timestamp_ns}, {recovered.timestamp_ns}]"
+            )
         if require_middle:
             middle = {s.source for s in ui_samples
                       if s.labels.get("hang id") == detected.labels["hang id"]
@@ -437,7 +439,7 @@ def validate(
         with open(report_json, "w", encoding="utf-8") as output:
             json.dump({"kind": kind, "files": files, "types": EXPECTED_TYPES,
                        "pairs": pair_evidence, "ordinary_waits": len(ordinary_waits),
-                       "ordinary_wait_overlap_count": 0,
+                       "labeled_waits": sum(1 for s in ordinary_waits if "hang id" in s.labels),
                        "samples": [{"values": s.values, "labels": s.labels, "stack": s.stack}
                                    for s in all_samples]}, output, indent=2)
     print(f"Evidence: {pair_evidence}")

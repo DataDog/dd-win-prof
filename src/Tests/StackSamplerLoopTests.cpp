@@ -143,6 +143,19 @@ class StackSamplerLoopTests : public ::testing::Test {
         thread->GetCurrentHangId()
     );
   }
+  static void CollectSample(
+      StackSamplerLoop& loop,
+      std::shared_ptr<ThreadInfo> thread,
+      std::chrono::nanoseconds timestamp,
+      std::chrono::nanoseconds duration,
+      PROFILING_TYPE profilingType,
+      ULONG waitingReason,
+      uint64_t hangId
+  ) {
+    loop.CollectOneThreadSample(
+        thread, timestamp, duration, profilingType, waitingReason, hangId
+    );
+  }
 
   // Simulates a Stop() committed while an iteration is about to run.
   static void RequestStop(StackSamplerLoop& loop) {
@@ -409,11 +422,10 @@ TEST_F(StackSamplerLoopTests, CpuAndWallSamplesKeepEachThreadsHangId) {
         EXPECT_EQ(sample.GetHangId(), expected.at(tid));
         if (checkWait) {
           auto wait = sample.GetValues()[_wallTimeProvider.GetValueOffsets()[1]];
-          if (expected.at(tid) != 0) {
-            EXPECT_EQ(wait, 0);
-          } else if (wait == 0) {
-            continue;  // the control thread hasn't parked yet
+          if (wait == 0) {
+            continue;  // the worker hasn't parked yet
           }
+          EXPECT_GT(wait, 0);
         }
         seen.insert(tid);
       }
@@ -424,6 +436,141 @@ TEST_F(StackSamplerLoopTests, CpuAndWallSamplesKeepEachThreadsHangId) {
   DrainSamples();
   park = true;
   EXPECT_TRUE(check(_wallTimeProvider, true));
+}
+
+TEST_F(
+    StackSamplerLoopTests,
+    MatchingObservationStreamProducesIdenticalWaitTotalsWithAndWithoutLiveId
+) {
+  auto thread = _threadList.GetThread(_sampledThreadId);
+  ASSERT_NE(thread, nullptr);
+  ASSERT_TRUE(WaitForThreadToBlockOnObject(thread->GetOsThreadHandle()))
+      << "sampled worker never reached its wait";
+
+  auto replay = [&](uint64_t liveId) {
+    _threadList.ResetProfilingState();
+    _configuration.SetCpuWallTimeSamplingPeriod(5ms);
+    StackSamplerLoop loop(&_configuration, &_threadList, nullptr, &_wallTimeProvider);
+    thread->SetCurrentHangId(liveId);
+
+    // Waiting, waiting, non-waiting (or unknown query), CPU-run reset, waiting.
+    CollectSample(
+        loop,
+        thread,
+        10ms,
+        5ms,
+        PROFILING_TYPE::WallTime,
+        kUserRequestWaitReason,
+        liveId
+    );
+    CollectSample(
+        loop,
+        thread,
+        16ms,
+        6ms,
+        PROFILING_TYPE::WallTime,
+        kUserRequestWaitReason,
+        liveId
+    );
+    CollectSample(
+        loop, thread, 21ms, 5ms, PROFILING_TYPE::WallTime, WAIT_REASON_NONE, liveId
+    );
+    thread->ResetWaitIfUnchanged(thread->GetLastWaitSampleTimestamp());
+    CollectSample(
+        loop,
+        thread,
+        30ms,
+        9ms,
+        PROFILING_TYPE::WallTime,
+        kUserRequestWaitReason,
+        liveId
+    );
+
+    std::vector<Sample> samples;
+    _wallTimeProvider.MoveSamples(samples);
+    return samples;
+  };
+
+  auto withoutId = replay(0);
+  auto withId = replay(42);
+  ASSERT_EQ(withoutId.size(), 4u);
+  ASSERT_EQ(withId.size(), 4u);
+
+  const auto wallOffset = _wallTimeProvider.GetValueOffsets()[0];
+  const auto waitOffset = _wallTimeProvider.GetValueOffsets()[1];
+  int64_t totalWithout = 0;
+  int64_t totalWith = 0;
+  for (size_t i = 0; i < withoutId.size(); ++i) {
+    EXPECT_EQ(withoutId[i].GetHangId(), 0u);
+    EXPECT_EQ(withId[i].GetHangId(), 42u);
+    EXPECT_EQ(withId[i].GetValues()[wallOffset], withoutId[i].GetValues()[wallOffset]);
+    EXPECT_EQ(withId[i].GetValues()[waitOffset], withoutId[i].GetValues()[waitOffset]);
+    totalWithout += withoutId[i].GetValues()[waitOffset];
+    totalWith += withId[i].GetValues()[waitOffset];
+  }
+  EXPECT_EQ(totalWith, totalWithout);
+  EXPECT_EQ(withId[0].GetValues()[waitOffset], std::chrono::nanoseconds(5ms).count());
+  EXPECT_EQ(withId[1].GetValues()[waitOffset], std::chrono::nanoseconds(6ms).count());
+  EXPECT_EQ(withId[2].GetValues()[waitOffset], 0);
+  EXPECT_EQ(withId[3].GetValues()[waitOffset], std::chrono::nanoseconds(5ms).count());
+}
+
+TEST_F(
+    StackSamplerLoopTests, NonWallSampleDoesNotChargeWaitAndUnrelatedThreadIsUnaffected
+) {
+  CpuTimeProvider cpu(_registry);
+  Sample::SetValuesCount(_registry.GetValueTypes().size());
+  _configuration.SetCpuWallTimeSamplingPeriod(5ms);
+  StackSamplerLoop loop(&_configuration, &_threadList, &cpu, &_wallTimeProvider);
+
+  auto thread = _threadList.GetThread(_sampledThreadId);
+  ASSERT_NE(thread, nullptr);
+  ASSERT_TRUE(WaitForThreadToBlockOnObject(thread->GetOsThreadHandle()))
+      << "sampled worker never reached its wait";
+
+  // Add an unrelated thread that must keep its own live ID and wait baseline.
+  ScopedHandle otherRelease(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(otherRelease.IsValid());
+  std::thread otherWorker([&] { ::WaitForSingleObject(otherRelease, INFINITE); });
+  HANDLE otherHandle = nullptr;
+  ASSERT_TRUE(
+      ::DuplicateHandle(
+          ::GetCurrentProcess(),
+          otherWorker.native_handle(),
+          ::GetCurrentProcess(),
+          &otherHandle,
+          0,
+          FALSE,
+          DUPLICATE_SAME_ACCESS
+      )
+  );
+  DWORD otherTid = ::GetThreadId(otherHandle);
+  _threadList.AddThread(otherTid, otherHandle);
+  auto otherThread = _threadList.GetThread(otherTid);
+  ASSERT_NE(otherThread, nullptr);
+  otherThread->SetCurrentHangId(0);
+  otherThread->SetLastWaitSampleTimestamp(100ms);
+
+  thread->SetCurrentHangId(77);
+  thread->SetLastWaitSampleTimestamp(10ms);
+
+  // Even if a wait reason is passed on a CPU sample, wait time is never charged.
+  CollectSample(
+      loop, thread, 25ms, 4ms, PROFILING_TYPE::CpuTime, kUserRequestWaitReason, 77
+  );
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 10ms);
+
+  std::vector<Sample> cpuSamples;
+  ASSERT_EQ(cpu.MoveSamples(cpuSamples), 1u);
+  EXPECT_EQ(cpuSamples[0].GetHangId(), 77u);
+  EXPECT_EQ(cpuSamples[0].GetValues()[_wallTimeProvider.GetValueOffsets()[1]], 0);
+  EXPECT_EQ(DrainSamples(), 0u);
+
+  EXPECT_EQ(otherThread->GetCurrentHangId(), 0u);
+  EXPECT_EQ(otherThread->GetLastWaitSampleTimestamp(), 100ms);
+
+  ::SetEvent(otherRelease);
+  otherWorker.join();
 }
 
 TEST_F(StackSamplerLoopTests, DestructionWithoutStartIsSafe) {

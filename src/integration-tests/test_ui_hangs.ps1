@@ -11,7 +11,7 @@
 #   3. At least one .pprof file was written
 #   4. UIHang=true/false pairs exist with the expected reason stack and
 #      ui-hang-time durations, zero CPU/wall/wait values on hang records,
-#      and no ordinary wait sample overlaps a detected hang
+#      and labeled ordinary wall/wait (sleep/wait) or CPU (cpu) coverage
 #   5. Invalid start/monitor/stop combinations are rejected with warnings
 #   6. Each lifecycle run exports its own completed RUM session record
 # If UIApp does not exit in time, a full dump and, when cdb is installed, the

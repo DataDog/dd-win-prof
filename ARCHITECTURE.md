@@ -46,7 +46,7 @@ them, or the application may fail to load.
 **`ProfilingSession.cpp/.h`** - The components of one run, created by Start and destroyed by Stop
 - Owns the configuration and callback snapshots, the providers, `ProfileExporter`, `SamplesCollector`, `StackSamplerLoop`, and the optional `UiHangDetector`
 - Start creates providers, exporter, collector and sampler, then starts the collector workers and the sampler thread; a failure releases them in reverse order without final export
-- Stop order: sampler, UI hang detector, collector with the final export, exporter, providers. An active hang therefore suppresses wait accounting until sampling ends.
+- Stop order: sampler, UI hang detector, collector with the final export, exporter, providers. An active hang therefore keeps labeling ordinary samples until sampling ends.
 
 ### Thread Management
 
@@ -125,8 +125,8 @@ fails, its event is missing; recovery tries a fresh capture under the same ID.
 
 The numeric `hang id` starts at 1 and increases across exports and sessions in
 one process. Both events and the hung thread's ordinary CPU/wall samples carry
-it; other samples omit it. The same snapshot suppresses ordinary `wait-time` while
-the ID is active. Samples before detection aren't labeled; a sample racing a
+it; other samples omit it. Observed `wait-time` stays on those ordinary wall
+samples while the ID is active. Samples before detection aren't labeled; a sample racing a
 boundary can fall on either side. An intermediate export can contain only labeled
 ordinary samples for that hang. Stopping or exiting during a hang does not
 manufacture a recovery event or charge the remaining duration.

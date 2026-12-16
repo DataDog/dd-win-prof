@@ -64,7 +64,8 @@ def validate_session(pprof_dir, row, previous_ids):
                 # Only the last (stopped) hang can have no endpoint at all.
                 if (active or missing_start not in (None, key)
                         or sample.timestamp_ns < int(row["block_ns"])
-                        or sample.values["wait-time"] or sample.values["ui-hang-time"]):
+                        or sample.values["ui-hang-time"]
+                        or (sample.values["wait-time"] and sample.values["wall-time"] <= 0)):
                     raise ValidationError(f"session {session}: unknown hang id {key}")
                 missing_start = key
         ids.add(key[1])

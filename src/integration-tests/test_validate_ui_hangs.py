@@ -75,7 +75,7 @@ class ValidateUiHangsTest(unittest.TestCase):
     def test_unknown_phase_rejected(self):
         self.reject([0, 0, 0, 0, 32], {"UIHang": "detected"}, "unexpected UIHang marker")
 
-    def episode(self, tid=1, hang_id=7):
+    def episode(self, tid=1, hang_id=7, wait_ns=400_000_000, cpu_ns=0, stack="Sleep"):
         def sample(ts, values, phase=None, labeled=True, source="2"):
             labels = {"thread_name": "UIApp_Main", "thread id": tid, "process_id": "42",
                       "end_timestamp_ns": ts * 1_000_000}
@@ -84,17 +84,20 @@ class ValidateUiHangsTest(unittest.TestCase):
             if phase:
                 labels["UIHang"] = phase
             return Sample(dict(zip((k for k, _ in EXPECTED_TYPES), values)), labels,
-                          "Sleep", ((1, 0x1234),), source)
-        return [
+                          stack, ((1, 0x1234),), source)
+        samples = [
             sample(20, [0, 0, 10, 10, 0], labeled=False, source="1"),
             sample(100, [0, 0, 0, 0, 32_000_000], "true", source="1"),
-            sample(300, [0, 0, 400_000_000, 0, 0]),
+            sample(300, [0, 0, 400_000_000, wait_ns, 0]),
             sample(500, [0, 0, 0, 0, 400_000_000], "false", source="3"),
         ]
+        if cpu_ns > 0:
+            samples.insert(3, sample(310, [cpu_ns, 1, 0, 0, 0]))
+        return samples
 
-    def run_episodes(self, samples, cycles=1, middle=False):
+    def run_episodes(self, samples, cycles=1, middle=False, kind="sleep"):
         with patch("validate_ui_hangs._load_all_samples", return_value=(samples, ["1", "2", "3"])):
-            validate("unused", "sleep", cycles, 432, 5, 64, require_middle=middle)
+            validate("unused", kind, cycles, 432, 5, 64, require_middle=middle)
 
     def lifecycle(self, second_id=8, second_source="2", first_recovery="1"):
         first = self.episode()
@@ -167,6 +170,37 @@ class ValidateUiHangsTest(unittest.TestCase):
             self.assertFalse(validate_session("unused", row, previous))
             with self.assertRaisesRegex(ValidationError, "advance across restart"):
                 validate_session("unused", row, previous)
+
+    def test_labeled_wait_required_for_sleep_and_wait_but_not_cpu(self):
+        with self.assertRaisesRegex(ValidationError, "no labeled wait-time"):
+            self.run_episodes(self.episode(wait_ns=0), kind="sleep")
+        self.run_episodes(
+            self.episode(wait_ns=0, cpu_ns=100_000_000, stack="BusySpin"), kind="cpu"
+        )
+
+    def test_labeled_non_wall_wait_charge_rejected(self):
+        samples = self.episode()
+        samples[2].values["wall-time"] = 0
+        with self.assertRaisesRegex(ValidationError, "non-wall sample charges wait time"):
+            self.run_episodes(samples)
+
+    def test_soak_missing_start_accepts_labeled_wait_but_rejects_non_wall_wait_and_hang_time(self):
+        samples = [self.episode()[0], self.episode()[2]]
+        row = {"session": 1, "block_ns": 10_000_000}
+        with patch("validate_restart_soak._load_all_samples", return_value=(samples, ["fixture"])):
+            self.assertTrue(validate_session("unused", row, set()))
+
+        bad_non_wall = [self.episode()[0], self.episode()[2]]
+        bad_non_wall[1].values["wall-time"] = 0
+        with patch("validate_restart_soak._load_all_samples", return_value=(bad_non_wall, ["fixture"])):
+            with self.assertRaisesRegex(ValidationError, "unknown hang id"):
+                validate_session("unused", row, set())
+
+        bad_hang_time = [self.episode()[0], self.episode()[2]]
+        bad_hang_time[1].values["ui-hang-time"] = 1
+        with patch("validate_restart_soak._load_all_samples", return_value=(bad_hang_time, ["fixture"])):
+            with self.assertRaisesRegex(ValidationError, "unknown hang id"):
+                validate_session("unused", row, set())
 
 
 if __name__ == "__main__":

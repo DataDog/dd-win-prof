@@ -547,7 +547,7 @@ TEST_F(ProfilingSessionTests, RealComponentsOfSequentialSessionsShareOnlyProcess
   EXPECT_EQ(first.callbacks, 0);
 }
 
-TEST_F(ProfilingSessionTests, RealComponentsStopDuringActiveHangResetsWaitBaseline) {
+TEST_F(ProfilingSessionTests, RealComponentsStopDuringActiveHangClearsHangId) {
   _configuration.SetCpuWallTimeSamplingPeriod(std::chrono::milliseconds(1));
   HungWindowThread hungWindow(_threadList);
   ASSERT_NE(hungWindow.Window(), nullptr);
@@ -568,9 +568,8 @@ TEST_F(ProfilingSessionTests, RealComponentsStopDuringActiveHangResetsWaitBaseli
   session->Stop();
 
   EXPECT_FALSE(pUiThread->IsHangDetected());
-  EXPECT_GT(
-      pUiThread->SetLastWaitSampleTimestamp(std::chrono::nanoseconds::zero()), baseline
-  );
+  EXPECT_EQ(pUiThread->GetCurrentHangId(), 0u);
+  EXPECT_GE(pUiThread->GetLastWaitSampleTimestamp(), baseline);
   EXPECT_EQ(recorder.callbacks, 1);
   EXPECT_EQ(recorder.finalCallbacks, 1);
 }

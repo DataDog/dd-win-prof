@@ -196,13 +196,14 @@ void StackSamplerLoop::CpuProfilingIteration() {
 
           pThreadInfo->SetCpuConsumption(currentConsumption, thisSampleTimestamp);
 
+          const auto hangId = pThreadInfo->GetCurrentHangId();
           CollectOneThreadSample(
               pThreadInfo,
               thisSampleTimestamp,
               cpuForSample,
               PROFILING_TYPE::CpuTime,
               WAIT_REASON_NONE,
-              pThreadInfo->GetCurrentHangId()
+              hangId
           );
 
           // don't scan more threads than nb logical cores
@@ -265,10 +266,7 @@ void StackSamplerLoop::WalltimeProfilingIteration() {
     auto [isWaiting, waitReason, failure] =
         OsSpecificApi::IsWaiting(pThreadInfo->GetOsThreadHandle());
     const auto hangId = pThreadInfo->GetCurrentHangId();
-    if (failure || !isWaiting || hangId != 0) {
-      //                                      ^-- during a hang, we don't want to emit
-      // wait sample to avoid double counting the wait time (the hang is already counted
-      // as wait time) but still emit a walltime sample
+    if (failure || !isWaiting) {
       waitReason = WAIT_REASON_NONE;
     }
 

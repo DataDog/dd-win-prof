@@ -436,10 +436,11 @@ TEST_F(
   EXPECT_EQ(samples[1].GetValues()[0], 1);
 
   // Backward wall-clock jump at recovery (timestamp < _hangDetectionTimestamp).
+  _pThread->SetLastWaitSampleTimestamp(123ms);
   DetectHang(200ms);
   _runtime.SetTime(350ms);
   _runtime.Deliver(Probe(41));
-  EXPECT_EQ(_pThread->SetLastWaitSampleTimestamp(0ns), 350ms);
+  EXPECT_EQ(_pThread->GetLastWaitSampleTimestamp(), 123ms);
   _runtime.RunTick();
   samples = providers.Drain();
   ASSERT_EQ(samples.size(), 2u);
@@ -519,6 +520,7 @@ TEST_F(UiHangDetectorSessionTests, QueuedProbeOfPreviousSessionIsIgnoredAfterRes
 TEST_F(UiHangDetectorSessionTests, HangRecoveredBeforeStopEndsOnce) {
   SessionProviders providers;
   auto detector = StartDetector(41, providers, 0ms);
+  _pThread->SetLastWaitSampleTimestamp(50ms);
   DetectHang(0ms);
   const auto id = _pThread->GetCurrentHangId();
 
@@ -530,6 +532,7 @@ TEST_F(UiHangDetectorSessionTests, HangRecoveredBeforeStopEndsOnce) {
   _runtime.SetTime(300ms);
   _runtime.Deliver(Probe(41));
   EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);  // before the watchdog's next tick
+  EXPECT_EQ(_pThread->GetLastWaitSampleTimestamp(), 50ms);
   _runtime.RunTick();
   StackFrameCollector::SetLoaderFlagsState(saved);
   EXPECT_FALSE(_pThread->IsHangDetected());
@@ -543,8 +546,8 @@ TEST_F(UiHangDetectorSessionTests, HangRecoveredBeforeStopEndsOnce) {
   EXPECT_EQ(samples[0].GetHangId(), id);
   EXPECT_EQ(samples[1].GetHangId(), id);
   EXPECT_TRUE(std::ranges::equal(samples[0].GetFrames(), samples[1].GetFrames()));
-  // Stop leaves the wait timestamp set by the recovery
-  EXPECT_EQ(_pThread->SetLastWaitSampleTimestamp(0ns), 300ms);
+  // Neither recovery nor Stop rewrites the wait timestamp.
+  EXPECT_EQ(_pThread->GetLastWaitSampleTimestamp(), 50ms);
   ExpectSessionCleared(*detector);
 }
 
@@ -585,6 +588,7 @@ TEST_F(UiHangDetectorSessionTests, FailedSecondStartRetriesStackCaptureOnRecover
 TEST_F(UiHangDetectorSessionTests, HangActiveAtStopClearsMarkerWithoutEndSample) {
   SessionProviders providers;
   auto detector = StartDetector(41, providers, 0ms);
+  _pThread->SetLastWaitSampleTimestamp(50ms);
   DetectHang(0ms);
 
   // an acknowledgement processed while Stop removes the hook still reaches the
@@ -601,13 +605,46 @@ TEST_F(UiHangDetectorSessionTests, HangActiveAtStopClearsMarkerWithoutEndSample)
   std::vector<Sample> samples = providers.Drain();
   ASSERT_EQ(samples.size(), 1u);
   ExpectSample(samples[0], UiHangSampleKind::Detected, 200ms, 200ms);
-  // the next wait sample does not count the hang duration
-  EXPECT_EQ(_pThread->SetLastWaitSampleTimestamp(0ns), 500ms);
+  // Active stop clears the hang ID without rewriting the wait timestamp.
+  EXPECT_EQ(_pThread->GetLastWaitSampleTimestamp(), 50ms);
   ExpectSessionCleared(*detector);
 
   detector->Stop();
   EXPECT_TRUE(providers.Drain().empty());
-  EXPECT_EQ(_pThread->SetLastWaitSampleTimestamp(0ns), 0ns);
+  EXPECT_EQ(_pThread->GetLastWaitSampleTimestamp(), 50ms);
+}
+
+TEST_F(UiHangDetectorSessionTests, StartAndRecoveryAffectOnlyMonitoredThreadLiveId) {
+  HungThread otherThread;
+  _threadList.AddThread(otherThread.Id(), otherThread.DuplicateHandle());
+  auto pOther = _threadList.GetThread(otherThread.Id());
+  ASSERT_NE(pOther, nullptr);
+  pOther->SetCurrentHangId(99);
+  pOther->SetLastWaitSampleTimestamp(77ms);
+  _pThread->SetLastWaitSampleTimestamp(55ms);
+
+  SessionProviders providers;
+  auto detector = StartDetector(41, providers, 0ms);
+  DetectHang(0ms);
+  EXPECT_NE(_pThread->GetCurrentHangId(), 0u);
+  EXPECT_EQ(pOther->GetCurrentHangId(), 99u);
+  EXPECT_EQ(_pThread->GetLastWaitSampleTimestamp(), 55ms);
+  EXPECT_EQ(pOther->GetLastWaitSampleTimestamp(), 77ms);
+
+  _runtime.SetTime(300ms);
+  _runtime.Deliver(Probe(41));
+  EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);
+  EXPECT_EQ(pOther->GetCurrentHangId(), 99u);
+  EXPECT_EQ(_pThread->GetLastWaitSampleTimestamp(), 55ms);
+  EXPECT_EQ(pOther->GetLastWaitSampleTimestamp(), 77ms);
+  _runtime.RunTick();
+
+  DetectHang(300ms);
+  detector->Stop();
+  EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);
+  EXPECT_EQ(pOther->GetCurrentHangId(), 99u);
+  EXPECT_EQ(_pThread->GetLastWaitSampleTimestamp(), 55ms);
+  EXPECT_EQ(pOther->GetLastWaitSampleTimestamp(), 77ms);
 }
 
 TEST_F(UiHangDetectorSessionTests, RepeatedSessionsOnSameWindowStayIndependent) {

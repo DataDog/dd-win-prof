@@ -38,7 +38,7 @@ build\src\Tests\Debug\Tests.exe
 | `DynamicModuleTests.cpp` | Dynamically loaded module handling |
 | `UuidTests.cpp` | UUID generation and formatting |
 | `SamplesCollectorTests.cpp` | `SamplesCollector` rollback when either worker cannot be created, explicit `Abort`, final export once (also with concurrent `Stop`), repeated `Stop`, per-instance shutdown state, and destruction |
-| `StackSamplerLoopTests.cpp` | One-shot loop lifecycle, immediate wake-up on `Stop`, no sample after a stop request; CPU/wall samples from two marked threads and an unaffected control, with wait suppression per thread |
+| `StackSamplerLoopTests.cpp` | One-shot loop lifecycle, immediate wake-up on `Stop`, no sample after a stop request; CPU/wall samples from two marked threads and an unaffected control, with observed wait preserved per thread |
 | `ThreadListTests.cpp` | Thread registration, iteration and session reset, including the atomic current hang ID |
 | `RumContextTests.cpp` | RUM application and session state, rotation, completed-session records, and compatible JSON metadata |
 | `UiHangDetectorLifetimeTests.cpp` | `UiHangDetector` activation rollback and retry for each stage, active-instance lifetime, teardown order, and hook callback or probe post racing `Stop`/destruction, driven through a fake runtime |

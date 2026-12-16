@@ -168,7 +168,7 @@ Validates everything in the local test **plus** that the profile was successfull
 |--------|----------|-------------------|
 | `test_rum_scenario.ps1` | Runner scenario 5 (local) | Log messages, pprof samples without view labels, and `.rum-views.json` companions with completed session records and valid timestamps and durations |
 | `test_rum_scenario_send.ps1` | Runner scenario 5 (with send) | Everything above **plus** successful profile upload to the backend (HTTP 200, no send errors) |
-| `test_ui_hangs.ps1` | Sleep / Wait / CPU, multi-export Sleep, and two sessions | Matching IDs, identical endpoint stacks, disjoint durations, labeled ordinary CPU/wall coverage, wait suppression, an endpoint-free middle export and lifecycle checks |
+| `test_ui_hangs.ps1` | Sleep / Wait / CPU, multi-export Sleep, and two sessions | Matching IDs, identical endpoint stacks, disjoint durations, labeled ordinary CPU/wall/wait coverage, an endpoint-free middle export and lifecycle checks |
 | `test_restart_soak.ps1` | Repeated sessions on one window | IDs advance without leaking across sessions, stop during a hang emits no end, stale probes cannot end the new hang, and thread/handle counts and private memory remain bounded |
 
 ## Regular regression tests
