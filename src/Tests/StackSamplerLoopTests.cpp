@@ -131,6 +131,13 @@ class StackSamplerLoopTests : public ::testing::Test {
   static void RunWalltimeIteration(StackSamplerLoop& loop) {
     loop.WalltimeProfilingIteration();
   }
+  static bool CollectCpu(
+      StackSamplerLoop& loop,
+      std::shared_ptr<ThreadInfo>& thread,
+      std::tuple<bool, std::chrono::milliseconds, bool> cpuQuery
+  ) {
+    return loop.CollectCpuTimeSample(thread, cpuQuery);
+  }
   static void CollectWall(
       StackSamplerLoop& loop,
       std::shared_ptr<ThreadInfo>& thread,
@@ -252,7 +259,7 @@ TEST_F(
   ASSERT_TRUE(WaitForThreadToBlockOnObject(thread->GetOsThreadHandle()))
       << "sampled worker never reached its wait";
   thread->SetCurrentHangId(7);
-  thread->SetLastWaitSampleTimestamp(10ns);
+  thread->ConsumeWaitDuration(10ns, 5ns);
   const auto wallTimestamp = 20ns;
   // The hook acknowledges the probe before the sampler snapshots the live ID.
   thread->SetCurrentHangId(0);
@@ -270,13 +277,38 @@ TEST_F(
 TEST_F(StackSamplerLoopTests, StaleObservationsDoNotOverwriteNewerWaitBaseline) {
   auto thread = _threadList.GetThread(_sampledThreadId);
   ASSERT_NE(thread, nullptr);
-  thread->SetLastWaitSampleTimestamp(10ns);
-  const auto cpuBaseline = thread->GetLastWaitSampleTimestamp();
-  thread->SetLastWaitSampleTimestamp(30ns);
-  thread->ResetWaitIfUnchanged(cpuBaseline);
+  EXPECT_EQ(thread->ConsumeWaitDuration(0ns, 10ns), 0ns);
+  EXPECT_EQ(thread->ConsumeWaitDuration(10ns, 10ns), 10ns);
+  EXPECT_EQ(thread->ConsumeWaitDuration(30ns, 10ns), 20ns);
+  EXPECT_EQ(thread->ConsumeWaitDuration(30ns, 10ns), 0ns);
   EXPECT_EQ(thread->ConsumeWaitDuration(20ns, 10ns), 0ns);
   EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 30ns);
   EXPECT_EQ(thread->ConsumeWaitDuration(35ns, 10ns), 5ns);
+  thread->ResetWait();
+  EXPECT_EQ(thread->ConsumeWaitDuration(80ns, 10ns), 10ns);
+}
+
+TEST_F(StackSamplerLoopTests, RunningEndsWaitWithoutCpuDeltaOrCapturedStack) {
+  CpuTimeProvider cpu(_registry);
+  Sample::SetValuesCount(_registry.GetValueTypes().size());
+  StackSamplerLoop loop(&_configuration, &_threadList, &cpu, nullptr);
+  auto thread = std::make_shared<ThreadInfo>(1, nullptr);  // cannot capture a stack
+  thread->SetCpuConsumption(4ms, 1ms);
+  thread->ConsumeWaitDuration(10ms, 5ms);
+
+  EXPECT_FALSE(CollectCpu(loop, thread, {true, 4ms, false}));
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 0ns);
+  EXPECT_EQ(thread->GetCpuTimestamp(), 1ms);
+  EXPECT_EQ(thread->ConsumeWaitDuration(30ms, 5ms), 5ms);
+
+  // Without a thread state, only an increase in consumption proves it ran.
+  EXPECT_FALSE(CollectCpu(loop, thread, {false, 4ms, true}));
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 30ms);
+  EXPECT_TRUE(CollectCpu(loop, thread, {false, 5ms, true}));
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 0ns);
+  EXPECT_EQ(thread->GetCpuConsumption(), 5ms);
+  std::vector<Sample> samples;
+  EXPECT_EQ(cpu.MoveSamples(samples), 0u);
 }
 
 TEST_F(StackSamplerLoopTests, StartAfterStopIsIgnored) {
@@ -464,7 +496,7 @@ TEST_F(
     // Both failure and a successful non-wait must discard a stale reason.
     CollectWall(loop, thread, 21ms, 5ms, {true, kUserRequestWaitReason, true});
     CollectWall(loop, thread, 26ms, 5ms, {false, kUserRequestWaitReason, false});
-    thread->ResetWaitIfUnchanged(thread->GetLastWaitSampleTimestamp());
+    EXPECT_FALSE(CollectCpu(loop, thread, {true, thread->GetCpuConsumption(), false}));
     CollectWall(loop, thread, 35ms, 9ms, {true, kUserRequestWaitReason, false});
 
     std::vector<Sample> samples;
@@ -503,6 +535,8 @@ TEST_F(
   CpuTimeProvider cpu(_registry);
   Sample::SetValuesCount(_registry.GetValueTypes().size());
   _configuration.SetCpuWallTimeSamplingPeriod(5ms);
+  _configuration.SetCpuThreadsThreshold(1);
+  _configuration.SetWalltimeThreadsThreshold(1);
   StackSamplerLoop loop(&_configuration, &_threadList, &cpu, &_wallTimeProvider);
 
   auto thread = _threadList.GetThread(_sampledThreadId);
@@ -533,10 +567,10 @@ TEST_F(
   auto otherThread = _threadList.GetThread(otherTid);
   ASSERT_NE(otherThread, nullptr);
   otherThread->SetCurrentHangId(0);
-  otherThread->SetLastWaitSampleTimestamp(100ms);
+  otherThread->ConsumeWaitDuration(100ms, 5ms);
 
   thread->SetCurrentHangId(77);
-  thread->SetLastWaitSampleTimestamp(10ms);
+  thread->ConsumeWaitDuration(10ms, 5ms);
 
   // Even if a wait reason is passed on a CPU sample, wait time is never charged.
   CollectSample(
@@ -550,8 +584,11 @@ TEST_F(
   EXPECT_EQ(cpuSamples[0].GetValues()[_wallTimeProvider.GetValueOffsets()[1]], 0);
   EXPECT_EQ(DrainSamples(), 0u);
 
+  // Both passes reach their budget on the first thread, skipping the other.
+  RunIteration(loop);
   EXPECT_EQ(otherThread->GetCurrentHangId(), 0u);
   EXPECT_EQ(otherThread->GetLastWaitSampleTimestamp(), 100ms);
+  EXPECT_EQ(otherThread->ConsumeWaitDuration(125ms, 5ms), 25ms);
 }
 
 TEST_F(StackSamplerLoopTests, DestructionWithoutStartIsSafe) {

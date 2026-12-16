@@ -411,6 +411,19 @@ class ProfilingSessionTests : public ::testing::Test {
     );
   }
 
+  // While the sampler runs, observe published samples, not its private baseline.
+  static std::chrono::nanoseconds TakeWaitTimestamp(ProfilingSession& session) {
+    auto& wall = *session._pWallTimeProvider;
+    std::vector<Sample> samples;
+    wall.MoveSamples(samples);
+    for (auto& sample : samples) {
+      if (sample.GetValues()[wall.GetValueOffsets()[1]] > 0) {
+        return sample.GetTimestamp();
+      }
+    }
+    return 0ns;
+  }
+
   // The fakes of _factory.
   std::unique_ptr<ProfilingSession> CreateFakeSession(
       const Configuration& configuration
@@ -558,13 +571,14 @@ TEST_F(ProfilingSessionTests, RealComponentsStopDuringActiveHangClearsHangId) {
   auto session = CreateSession(recorder);
 
   ASSERT_TRUE(session->Start());
-  ASSERT_TRUE(WaitUntil([&] {
-    return pUiThread->GetLastWaitSampleTimestamp().count() > 0;
-  }));
   ASSERT_TRUE(session->MonitorWindowHangs(hungWindow.Window(), ProbeMessageId()));
   ASSERT_TRUE(WaitUntil([&] { return pUiThread->IsHangDetected(); }));
 
-  const auto baseline = pUiThread->GetLastWaitSampleTimestamp();
+  auto baseline = 0ns;
+  ASSERT_TRUE(WaitUntil([&] {
+    baseline = TakeWaitTimestamp(*session);
+    return baseline > 0ns;
+  }));
   session->Stop();
 
   EXPECT_FALSE(pUiThread->IsHangDetected());
@@ -572,6 +586,15 @@ TEST_F(ProfilingSessionTests, RealComponentsStopDuringActiveHangClearsHangId) {
   EXPECT_GE(pUiThread->GetLastWaitSampleTimestamp(), baseline);
   EXPECT_EQ(recorder.callbacks, 1);
   EXPECT_EQ(recorder.finalCallbacks, 1);
+
+  // Reuse the thread but stop before the second sampler's first tick.
+  _configuration.SetCpuWallTimeSamplingPeriod(1h);
+  auto nextSession = CreateSession(recorder);
+  ASSERT_TRUE(nextSession->Start());
+  nextSession->Stop();
+  EXPECT_EQ(_threadList.GetThread(hungWindow.ThreadId()), pUiThread);
+  EXPECT_EQ(pUiThread->GetLastWaitSampleTimestamp(), 0ns);
+  EXPECT_EQ(pUiThread->ConsumeWaitDuration(10ms, 5ms), 5ms);
 }
 
 // Start

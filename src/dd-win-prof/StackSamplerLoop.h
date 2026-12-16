@@ -60,6 +60,10 @@ class StackSamplerLoop : public IStackSamplerLoop {
   void MainLoopIteration();
   void CpuProfilingIteration();
   void WalltimeProfilingIteration();
+  bool CollectCpuTimeSample(
+      std::shared_ptr<ThreadInfo>& pThreadInfo,
+      std::tuple<bool, std::chrono::milliseconds, bool> cpuQuery
+  );
   void CollectWallTimeSample(
       std::shared_ptr<ThreadInfo>& pThreadInfo,
       std::chrono::nanoseconds timestamp,

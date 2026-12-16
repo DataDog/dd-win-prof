@@ -415,7 +415,7 @@ TEST(ThreadListTests, ResetProfilingState_ClearsSessionStateAndIterators) {
   ASSERT_NE(thread, nullptr);
 
   thread->SetLastWalltimeSampleTimestamp(123ns);
-  thread->SetLastWaitSampleTimestamp(456ns);
+  EXPECT_EQ(thread->ConsumeWaitDuration(456ns, 5ns), 5ns);
   thread->SetCpuConsumption(std::chrono::milliseconds::max(), 789ns);
   EXPECT_EQ(thread->SetCurrentHangId(31), 0u);
   EXPECT_EQ(thread->SetCurrentHangId(32), 31u);
@@ -427,7 +427,8 @@ TEST(ThreadListTests, ResetProfilingState_ClearsSessionStateAndIterators) {
 
   EXPECT_FALSE(thread->IsHangDetected());
   EXPECT_EQ(thread->SetLastWalltimeSampleTimestamp(1ns), 0ns);
-  EXPECT_EQ(thread->SetLastWaitSampleTimestamp(1ns), 0ns);
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 0ns);
+  EXPECT_EQ(thread->ConsumeWaitDuration(1ns, 5ns), 5ns);
   EXPECT_EQ(thread->GetCpuTimestamp(), 0ns);
   EXPECT_NE(thread->GetCpuConsumption(), std::chrono::milliseconds::max());
 

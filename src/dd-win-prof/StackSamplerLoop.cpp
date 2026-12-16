@@ -150,72 +150,68 @@ void StackSamplerLoop::CpuProfilingIteration() {
         continue;
       }
 
-      // sample only if the thread is currently running on a core
-      auto lastConsumption = pThreadInfo->GetCpuConsumption();
-      const auto waitBaseline = pThreadInfo->GetLastWaitSampleTimestamp();
-      auto [isRunning, currentConsumption, failure] =
-          OsSpecificApi::IsRunning(pThreadInfo->GetOsThreadHandle());
-
-      // Note: it is not possible to get this information on Windows 32-bit or in some
-      // cases in 64-bit
-      //       so isRunning should be true if this thread consumed some CPU since the
-      //       last iteration
-      if (failure) {
-        isRunning = (lastConsumption < currentConsumption);
-      }
-
-      if (isRunning) {
-        // if it was waiting, reset the waiting timestamp
-        // TODO: not sure if a wait sample should be generated in case it was waiting
-        // when we detect that it is now running...
-        //       maybe the cpu iteration should happen before the walltime iteration?
-        pThreadInfo->ResetWaitIfUnchanged(waitBaseline);
-
-        auto cpuDelta = currentConsumption - lastConsumption;
-
-        // we don't collect a sample for this thread is no CPU was consumed since the
-        // last check
-        if (cpuDelta > 0ms) {
-          auto lastCpuTimestamp = pThreadInfo->GetCpuTimestamp();
-          auto thisSampleTimestamp = OpSysTools::GetHighPrecisionTimestamp();
-
-          // Work in nanoseconds to avoid precision loss when capping.
-          std::chrono::nanoseconds cpuForSample = cpuDelta;
-
-          // For the first computation, no need to deal with overlapping CPU usage
-          if (lastCpuTimestamp != 0ns) {
-            // detect overlapping CPU usage
-            auto threshold = lastCpuTimestamp + cpuForSample;
-            if (threshold > thisSampleTimestamp) {
-              // Cap to elapsed wall-clock time to avoid over-counting.
-              // Subtract 1µs safety margin to avoid attributing 100% CPU.
-              auto elapsed = thisSampleTimestamp - lastCpuTimestamp;
-              cpuForSample = elapsed > 1us ? elapsed - 1us : 0ns;
-            }
-          }
-
-          pThreadInfo->SetCpuConsumption(currentConsumption, thisSampleTimestamp);
-
-          const auto hangId = pThreadInfo->GetCurrentHangId();
-          CollectOneThreadSample(
-              pThreadInfo,
-              thisSampleTimestamp,
-              cpuForSample,
-              PROFILING_TYPE::CpuTime,
-              WAIT_REASON_NONE,
-              hangId
-          );
-
-          // don't scan more threads than nb logical cores
-          sampledThreads++;
-          if (sampledThreads >= _nbCores) {
-            break;
-          }
+      if (CollectCpuTimeSample(
+              pThreadInfo, OsSpecificApi::IsRunning(pThreadInfo->GetOsThreadHandle())
+          )) {
+        // Don't sample more threads than logical cores.
+        if (++sampledThreads >= _nbCores) {
+          break;
         }
       }
       pThreadInfo.reset();
     }
   }
+}
+
+// Returns whether the observation counts against the CPU sampling budget, even
+// if the subsequent stack capture fails.
+bool StackSamplerLoop::CollectCpuTimeSample(
+    std::shared_ptr<ThreadInfo>& pThreadInfo,
+    std::tuple<bool, std::chrono::milliseconds, bool> cpuQuery
+) {
+  auto [isRunning, currentConsumption, failure] = cpuQuery;
+  const auto lastConsumption = pThreadInfo->GetCpuConsumption();
+  if (failure) {
+    // When the OS cannot report the thread state, infer it from CPU consumption.
+    isRunning = lastConsumption < currentConsumption;
+  }
+  if (!isRunning) {
+    return false;
+  }
+
+  // Running ends a wait even before the CPU counter advances.
+  pThreadInfo->ResetWait();
+  auto cpuDelta = currentConsumption - lastConsumption;
+  if (cpuDelta <= 0ms) {
+    return false;
+  }
+
+  auto lastCpuTimestamp = pThreadInfo->GetCpuTimestamp();
+  auto thisSampleTimestamp = OpSysTools::GetHighPrecisionTimestamp();
+
+  // Work in nanoseconds to avoid precision loss when capping.
+  std::chrono::nanoseconds cpuForSample = cpuDelta;
+  if (lastCpuTimestamp != 0ns) {
+    auto threshold = lastCpuTimestamp + cpuForSample;
+    if (threshold > thisSampleTimestamp) {
+      // Cap to elapsed wall-clock time to avoid over-counting.
+      // Subtract 1µs safety margin to avoid attributing 100% CPU.
+      auto elapsed = thisSampleTimestamp - lastCpuTimestamp;
+      cpuForSample = elapsed > 1us ? elapsed - 1us : 0ns;
+    }
+  }
+
+  pThreadInfo->SetCpuConsumption(currentConsumption, thisSampleTimestamp);
+  const auto hangId = pThreadInfo->GetCurrentHangId();
+  CollectOneThreadSample(
+      pThreadInfo,
+      thisSampleTimestamp,
+      cpuForSample,
+      PROFILING_TYPE::CpuTime,
+      WAIT_REASON_NONE,
+      hangId
+  );
+  return true;
 }
 
 void StackSamplerLoop::WalltimeProfilingIteration() {

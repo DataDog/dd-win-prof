@@ -40,37 +40,22 @@ class ThreadInfo {
     return prevValue;
   }
 
-  inline std::chrono::nanoseconds SetLastWaitSampleTimestamp(
-      std::chrono::nanoseconds timestamp
-  ) {
-    return _lastWaitSampleTimestamp.exchange(timestamp, std::memory_order_relaxed);
-  }
+  // Only the sampler accesses the wait baseline while a session is running.
+  void ResetWait() { _lastWaitSampleTimestamp = 0ns; }
 
   std::chrono::nanoseconds GetLastWaitSampleTimestamp() const {
-    return _lastWaitSampleTimestamp.load(std::memory_order_relaxed);
-  }
-
-  void ResetWaitIfUnchanged(std::chrono::nanoseconds observed) {
-    if (observed != 0ns) {
-      _lastWaitSampleTimestamp.compare_exchange_strong(
-          observed, 0ns, std::memory_order_relaxed
-      );
-    }
+    return _lastWaitSampleTimestamp;
   }
 
   std::chrono::nanoseconds ConsumeWaitDuration(
       std::chrono::nanoseconds timestamp, std::chrono::nanoseconds firstWait
   ) {
-    auto previous = GetLastWaitSampleTimestamp();
-    while (previous < timestamp) {
-      if (_lastWaitSampleTimestamp.compare_exchange_weak(
-              previous, timestamp, std::memory_order_relaxed
-          )) {
-        return previous == 0ns ? firstWait : timestamp - previous;
-      }
+    const auto previous = _lastWaitSampleTimestamp;
+    if (timestamp <= previous) {
+      return 0ns;
     }
-    // A duplicate or stale observation must not move the baseline backwards.
-    return 0ns;
+    _lastWaitSampleTimestamp = timestamp;
+    return previous == 0ns ? firstWait : timestamp - previous;
   }
 
   inline bool IsHangDetected() const { return GetCurrentHangId() != 0; }
@@ -90,7 +75,7 @@ class ThreadInfo {
     _lastWalltimeSampleTimestamp = 0ns;
     _cpuConsumption = cpuConsumption;
     _timestamp = 0ns;
-    _lastWaitSampleTimestamp.store(0ns, std::memory_order_relaxed);
+    ResetWait();
     _currentHangId.store(0, std::memory_order_release);
   }
 
@@ -125,11 +110,8 @@ class ThreadInfo {
   // timestamp of the last CPU consumption sample
   std::chrono::nanoseconds _timestamp;
 
-  // keep track of the last time this thread was seen as waiting
-  // --> should be reset to 0 when the thread is no more waiting
-  //     (i.e. CPU profiler and lock detection part of walltime profiler)
-  // since we don't have the start/ end time of the wait, we "jump" from wait to wait
-  std::atomic<std::chrono::nanoseconds> _lastWaitSampleTimestamp;
+  // Zero means the next wait counts one nominal sampling period.
+  std::chrono::nanoseconds _lastWaitSampleTimestamp{0ns};
 
   // set when a UI hang has been detected for this thread and reset once the
   // thread is responsive again
