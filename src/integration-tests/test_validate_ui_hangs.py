@@ -172,11 +172,28 @@ class ValidateUiHangsTest(unittest.TestCase):
                 validate_session("unused", row, previous)
 
     def test_labeled_wait_required_for_sleep_and_wait_but_not_cpu(self):
-        with self.assertRaisesRegex(ValidationError, "no labeled wait-time"):
-            self.run_episodes(self.episode(wait_ns=0), kind="sleep")
+        for kind, stack in (("sleep", "Sleep"), ("wait", "WaitForSingleObject")):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValidationError, "no labeled wait-time"):
+                self.run_episodes(self.episode(wait_ns=0, stack=stack), kind=kind)
         self.run_episodes(
             self.episode(wait_ns=0, cpu_ns=100_000_000, stack="BusySpin"), kind="cpu"
         )
+
+    def test_report_counts_overlapping_waits_separately_from_labeled_waits(self):
+        samples = self.episode()
+        # Recovery is at 500 ms; the protected interval ends at 490 ms.
+        for tid, duration_ms in ((1, 30), (1, 20), (2, 30)):
+            wait = self.episode(tid=tid)[0]
+            wait.labels["end_timestamp_ns"] = 510_000_000
+            wait.values["wall-time"] = wait.values["wait-time"] = duration_ms * 1_000_000
+            samples.append(wait)
+        with patch("validate_ui_hangs._load_all_samples", return_value=(samples, ["fixture"])), \
+                patch("builtins.open"), patch("validate_ui_hangs.json.dump") as dump:
+            validate("unused", "sleep", 1, 432, 5, 64, report_json="validation.json")
+        report = dump.call_args.args[0]
+        self.assertEqual(report["ordinary_wait_overlap_count"], 2)
+        self.assertEqual(report["labeled_waits"], 1)
+        self.assertEqual(report["pairs"][0]["ordinary_wait_ns"], 400_000_000)
 
     def test_labeled_non_wall_wait_charge_rejected(self):
         samples = self.episode()

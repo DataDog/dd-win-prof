@@ -69,7 +69,7 @@ class ThreadInfo {
         return previous == 0ns ? firstWait : timestamp - previous;
       }
     }
-    // The hook already established a newer baseline at recovery.
+    // A duplicate or stale observation must not move the baseline backwards.
     return 0ns;
   }
 

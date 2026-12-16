@@ -66,8 +66,10 @@ Exercises the UI hang detector via **UIApp** in headless automation mode. For
 each hang kind (Sleep, Wait, CPU) it launches `UIApp.exe`, waits for it to
 finish, and validates the pprof with `validate_ui_hangs.py`: `UIHang=true/false`
 pairs match by numeric `(thread id, hang id)` on `UIApp_Main`. Recovery reuses
-the detected stack (including the expected blocking frame). No
-ordinary wait sample overlaps a detected hang. Hang endpoints carry only
+the detected stack (including the expected blocking frame). Ordinary wall
+samples keep observed waits during hangs. Sleep and Wait require positive
+labeled wait time for each pair; a CPU spin requires CPU activity but can
+have zero wait time. Hang endpoints carry only
 `ui-hang-time` / `nanoseconds`, with zero CPU/wall/wait values; ordinary samples
 carry zero hang duration. Detection and recovery contribute disjoint durations,
 not two copies of the full freeze. Only ordinary samples labeled with that hang's
@@ -95,8 +97,11 @@ pwsh .\test_ui_hangs.ps1 -Config Release -KeepArtifacts
 | `-OutputRoot` | `%TEMP%\dd-ui-hang-test` | Parent folder; each run creates a `yyyyMMdd_HHmmss` subfolder holding per-kind `pprof`/`logs` |
 | `-KeepArtifacts` | *(off)* | Keep artifacts even on success (kept automatically on failure) |
 
-`validation.json` retains decoded samples and per-pair duration, wait-isolation,
-CPU and wall coverage evidence when artifacts are kept. Windows PowerShell 5.1
+`validation.json` retains decoded samples, each pair's duration and labeled
+CPU, wall and wait totals. `labeled_waits` counts waits with a live hang ID.
+`ordinary_wait_overlap_count` counts waits whose intervals overlap a same-thread
+hang after boundary slack, even if they end after recovery without an ID.
+Overlap is diagnostic, not a failure. Windows PowerShell 5.1
 and PowerShell 7 are supported; select the configuration explicitly to avoid
 using an older Debug executable.
 

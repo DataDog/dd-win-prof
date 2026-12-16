@@ -77,6 +77,8 @@ class StackSamplerLoopTests : public ::testing::Test {
     );
     ASSERT_TRUE(_deadline->IsValid());
 
+    // Direct sampler calls require enabled providers regardless of the environment.
+    _configuration.ResetToDefaults();
     _previousValuesCount = Sample::ValuesCount;
     Sample::SetValuesCount(_registry.GetValueTypes().size());
 
@@ -129,19 +131,14 @@ class StackSamplerLoopTests : public ::testing::Test {
   static void RunWalltimeIteration(StackSamplerLoop& loop) {
     loop.WalltimeProfilingIteration();
   }
-  static void CollectWaiting(
+  static void CollectWall(
       StackSamplerLoop& loop,
-      std::shared_ptr<ThreadInfo> thread,
-      std::chrono::nanoseconds timestamp
+      std::shared_ptr<ThreadInfo>& thread,
+      std::chrono::nanoseconds timestamp,
+      std::chrono::nanoseconds duration,
+      std::tuple<bool, ULONG, bool> waitQuery
   ) {
-    loop.CollectOneThreadSample(
-        thread,
-        timestamp,
-        10ms,
-        PROFILING_TYPE::WallTime,
-        kUserRequestWaitReason,
-        thread->GetCurrentHangId()
-    );
+    loop.CollectWallTimeSample(thread, timestamp, duration, waitQuery);
   }
   static void CollectSample(
       StackSamplerLoop& loop,
@@ -256,20 +253,30 @@ TEST_F(
       << "sampled worker never reached its wait";
   thread->SetCurrentHangId(7);
   thread->SetLastWaitSampleTimestamp(10ns);
-  const auto cpuBaseline = thread->GetLastWaitSampleTimestamp();
   const auto wallTimestamp = 20ns;
-  // Both samplers started their observation before the hook acknowledged the probe.
-  thread->SetLastWaitSampleTimestamp(30ns);
+  // The hook acknowledges the probe before the sampler snapshots the live ID.
   thread->SetCurrentHangId(0);
-  thread->ResetWaitIfUnchanged(cpuBaseline);
-  CollectWaiting(loop, thread, wallTimestamp);
-  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 30ns);
-  CollectWaiting(loop, thread, 35ns);
+  CollectWall(loop, thread, wallTimestamp, 10ns, {true, kUserRequestWaitReason, false});
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), wallTimestamp);
+  CollectWall(loop, thread, 35ns, 15ns, {true, kUserRequestWaitReason, false});
   std::vector<Sample> samples;
   ASSERT_EQ(_wallTimeProvider.MoveSamples(samples), 2u);
   auto offset = _wallTimeProvider.GetValueOffsets()[1];
-  EXPECT_EQ(samples[0].GetValues()[offset], 0);
-  EXPECT_EQ(samples[1].GetValues()[offset], 5);
+  EXPECT_EQ(samples[0].GetHangId(), 0u);
+  EXPECT_EQ(samples[0].GetValues()[offset], 10);
+  EXPECT_EQ(samples[1].GetValues()[offset], 15);
+}
+
+TEST_F(StackSamplerLoopTests, StaleObservationsDoNotOverwriteNewerWaitBaseline) {
+  auto thread = _threadList.GetThread(_sampledThreadId);
+  ASSERT_NE(thread, nullptr);
+  thread->SetLastWaitSampleTimestamp(10ns);
+  const auto cpuBaseline = thread->GetLastWaitSampleTimestamp();
+  thread->SetLastWaitSampleTimestamp(30ns);
+  thread->ResetWaitIfUnchanged(cpuBaseline);
+  EXPECT_EQ(thread->ConsumeWaitDuration(20ns, 10ns), 0ns);
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 30ns);
+  EXPECT_EQ(thread->ConsumeWaitDuration(35ns, 10ns), 5ns);
 }
 
 TEST_F(StackSamplerLoopTests, StartAfterStopIsIgnored) {
@@ -408,7 +415,6 @@ TEST_F(StackSamplerLoopTests, CpuAndWallSamplesKeepEachThreadsHangId) {
     _threadList.GetThread(tid)->SetCurrentHangId(id);
     expected[tid] = id;
   }
-  _configuration.ResetToDefaults();
   StackSamplerLoop loop(&_configuration, &_threadList, &cpu, &_wallTimeProvider);
   auto check = [&](CollectorBase& provider, bool checkWait) {
     std::set<DWORD> seen;
@@ -453,38 +459,13 @@ TEST_F(
     StackSamplerLoop loop(&_configuration, &_threadList, nullptr, &_wallTimeProvider);
     thread->SetCurrentHangId(liveId);
 
-    // Waiting, waiting, non-waiting (or unknown query), CPU-run reset, waiting.
-    CollectSample(
-        loop,
-        thread,
-        10ms,
-        5ms,
-        PROFILING_TYPE::WallTime,
-        kUserRequestWaitReason,
-        liveId
-    );
-    CollectSample(
-        loop,
-        thread,
-        16ms,
-        6ms,
-        PROFILING_TYPE::WallTime,
-        kUserRequestWaitReason,
-        liveId
-    );
-    CollectSample(
-        loop, thread, 21ms, 5ms, PROFILING_TYPE::WallTime, WAIT_REASON_NONE, liveId
-    );
+    CollectWall(loop, thread, 10ms, 5ms, {true, kUserRequestWaitReason, false});
+    CollectWall(loop, thread, 16ms, 6ms, {true, kUserRequestWaitReason, false});
+    // Both failure and a successful non-wait must discard a stale reason.
+    CollectWall(loop, thread, 21ms, 5ms, {true, kUserRequestWaitReason, true});
+    CollectWall(loop, thread, 26ms, 5ms, {false, kUserRequestWaitReason, false});
     thread->ResetWaitIfUnchanged(thread->GetLastWaitSampleTimestamp());
-    CollectSample(
-        loop,
-        thread,
-        30ms,
-        9ms,
-        PROFILING_TYPE::WallTime,
-        kUserRequestWaitReason,
-        liveId
-    );
+    CollectWall(loop, thread, 35ms, 9ms, {true, kUserRequestWaitReason, false});
 
     std::vector<Sample> samples;
     _wallTimeProvider.MoveSamples(samples);
@@ -493,8 +474,8 @@ TEST_F(
 
   auto withoutId = replay(0);
   auto withId = replay(42);
-  ASSERT_EQ(withoutId.size(), 4u);
-  ASSERT_EQ(withId.size(), 4u);
+  ASSERT_EQ(withoutId.size(), 5u);
+  ASSERT_EQ(withId.size(), 5u);
 
   const auto wallOffset = _wallTimeProvider.GetValueOffsets()[0];
   const auto waitOffset = _wallTimeProvider.GetValueOffsets()[1];
@@ -512,7 +493,8 @@ TEST_F(
   EXPECT_EQ(withId[0].GetValues()[waitOffset], std::chrono::nanoseconds(5ms).count());
   EXPECT_EQ(withId[1].GetValues()[waitOffset], std::chrono::nanoseconds(6ms).count());
   EXPECT_EQ(withId[2].GetValues()[waitOffset], 0);
-  EXPECT_EQ(withId[3].GetValues()[waitOffset], std::chrono::nanoseconds(5ms).count());
+  EXPECT_EQ(withId[3].GetValues()[waitOffset], 0);
+  EXPECT_EQ(withId[4].GetValues()[waitOffset], std::chrono::nanoseconds(5ms).count());
 }
 
 TEST_F(
@@ -529,9 +511,11 @@ TEST_F(
       << "sampled worker never reached its wait";
 
   // Add an unrelated thread that must keep its own live ID and wait baseline.
-  ScopedHandle otherRelease(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
-  ASSERT_TRUE(otherRelease.IsValid());
-  std::thread otherWorker([&] { ::WaitForSingleObject(otherRelease, INFINITE); });
+  std::jthread otherWorker([this](std::stop_token stop) {
+    while (!stop.stop_requested()) {
+      ::WaitForSingleObject(_releaseEvent, 50);
+    }
+  });
   HANDLE otherHandle = nullptr;
   ASSERT_TRUE(
       ::DuplicateHandle(
@@ -568,9 +552,6 @@ TEST_F(
 
   EXPECT_EQ(otherThread->GetCurrentHangId(), 0u);
   EXPECT_EQ(otherThread->GetLastWaitSampleTimestamp(), 100ms);
-
-  ::SetEvent(otherRelease);
-  otherWorker.join();
 }
 
 TEST_F(StackSamplerLoopTests, DestructionWithoutStartIsSafe) {

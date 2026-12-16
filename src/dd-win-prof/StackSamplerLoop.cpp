@@ -262,28 +262,33 @@ void StackSamplerLoop::WalltimeProfilingIteration() {
         pThreadInfo->SetLastWalltimeSampleTimestamp(thisSampleTimestamp);
     auto duration = ComputeWallTime(thisSampleTimestamp, prevSampleTimestamp);
 
-    // check if the thread is waiting and for which reason
-    auto [isWaiting, waitReason, failure] =
-        OsSpecificApi::IsWaiting(pThreadInfo->GetOsThreadHandle());
-    const auto hangId = pThreadInfo->GetCurrentHangId();
-    if (failure || !isWaiting) {
-      waitReason = WAIT_REASON_NONE;
-    }
-
-    // get callstack and create sample
-    CollectOneThreadSample(
+    CollectWallTimeSample(
         pThreadInfo,
         thisSampleTimestamp,
         duration,
-        PROFILING_TYPE::WallTime,
-        waitReason,
-        hangId
+        OsSpecificApi::IsWaiting(pThreadInfo->GetOsThreadHandle())
     );
 
     pThreadInfo.reset();
     i++;
 
   } while (i < sampledThreadsCount);
+}
+
+void StackSamplerLoop::CollectWallTimeSample(
+    std::shared_ptr<ThreadInfo>& pThreadInfo,
+    std::chrono::nanoseconds timestamp,
+    std::chrono::nanoseconds duration,
+    std::tuple<bool, ULONG, bool> waitQuery
+) {
+  const auto hangId = pThreadInfo->GetCurrentHangId();
+  auto [isWaiting, waitReason, failure] = waitQuery;
+  if (failure || !isWaiting) {
+    waitReason = WAIT_REASON_NONE;
+  }
+  CollectOneThreadSample(
+      pThreadInfo, timestamp, duration, PROFILING_TYPE::WallTime, waitReason, hangId
+  );
 }
 
 void StackSamplerLoop::CollectOneThreadSample(

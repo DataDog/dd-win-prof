@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <tuple>
 
 #include "Configuration.h"
 #include "CpuTimeProvider.h"
@@ -59,6 +60,12 @@ class StackSamplerLoop : public IStackSamplerLoop {
   void MainLoopIteration();
   void CpuProfilingIteration();
   void WalltimeProfilingIteration();
+  void CollectWallTimeSample(
+      std::shared_ptr<ThreadInfo>& pThreadInfo,
+      std::chrono::nanoseconds timestamp,
+      std::chrono::nanoseconds duration,
+      std::tuple<bool, ULONG, bool> waitQuery
+  );
   void CollectOneThreadSample(
       std::shared_ptr<ThreadInfo>& pThreadInfo,
       std::chrono::nanoseconds thisSampleTimestamp,

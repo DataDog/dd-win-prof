@@ -436,9 +436,19 @@ def validate(
             )
 
     if report_json:
+        # A wait can span recovery even when its end has no live hang ID.
+        overlap_count = sum(
+            1 for wait in ordinary_waits if any(
+                wait.labels["thread id"] == detected.labels["thread id"]
+                and wait.timestamp_ns - wait.values["wait-time"] < recovered.timestamp_ns - grace_ns
+                and wait.timestamp_ns > detected.timestamp_ns + grace_ns
+                for detected, recovered in pairs
+            )
+        )
         with open(report_json, "w", encoding="utf-8") as output:
             json.dump({"kind": kind, "files": files, "types": EXPECTED_TYPES,
                        "pairs": pair_evidence, "ordinary_waits": len(ordinary_waits),
+                       "ordinary_wait_overlap_count": overlap_count,
                        "labeled_waits": sum(1 for s in ordinary_waits if "hang id" in s.labels),
                        "samples": [{"values": s.values, "labels": s.labels, "stack": s.stack}
                                    for s in all_samples]}, output, indent=2)
