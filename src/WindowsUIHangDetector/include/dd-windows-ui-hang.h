@@ -28,8 +28,9 @@ typedef int32_t DDUIHangResult;
 #define DD_UI_HANG_DETECTED 1
 #define DD_UI_HANG_RECOVERED 2
 
-// A probe still pending at a watchdog check after >= 96 ms (32 ms ticks) can
-// establish a hang. The post is not proof of when a stall actually started.
+// Timing starts when posting succeeds. A probe still pending at a watchdog
+// check after >= 96 ms (32 ms ticks) can establish a hang. The post is not
+// proof of when a stall actually started.
 // Both phases carry the same detection fields. Unix timestamps are in ns, with
 // each endpoint advanced to at least 1 ns after its predecessor if the clock
 // stalls or goes backwards. Never subtract them to measure elapsed time.

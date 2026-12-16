@@ -20,4 +20,15 @@ if(PROJECT_IS_TOP_LEVEL)
     target_link_libraries(ProbeStateTests PRIVATE WindowsUIHangDetector)
     set_target_properties(ProbeStateTests PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
     add_test(NAME ProbeStateTests COMMAND ProbeStateTests)
+
+    foreach(mode IN ITEMS add_subdirectory FetchContent)
+        add_test(NAME Consumer.${mode} COMMAND "${CMAKE_CTEST_COMMAND}"
+            --build-and-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/consumer" "${CMAKE_CURRENT_BINARY_DIR}/${mode}"
+            --build-generator "${CMAKE_GENERATOR}"
+            --build-generator-platform "${CMAKE_GENERATOR_PLATFORM}"
+            --build-generator-toolset "${CMAKE_GENERATOR_TOOLSET}"
+            --build-config "$<CONFIG>"
+            --build-project DetectorConsumer
+            --build-options -DEMBED_VIA=${mode} -DFETCHCONTENT_FULLY_DISCONNECTED=ON)
+    endforeach()
 endif()

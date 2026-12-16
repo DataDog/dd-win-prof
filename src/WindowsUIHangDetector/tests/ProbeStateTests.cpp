@@ -109,6 +109,30 @@ void FailedAndAcknowledgedPostsNeverCommit() {
   CHECK(!state.Check() && !state.TryPost());
 }
 
+void TimeBeforeEnqueueDoesNotCountAsPending() {
+  struct DelayedPost : FakeInput {
+    bool Post(Probe probe) noexcept override {
+      SetMs(100);  // watchdog descheduled before the message reaches the queue
+      return FakeInput::Post(probe);
+    }
+  } input;
+  ProbeState state(42, 7, input);
+  input.SetMs(0);
+  CHECK(state.TryPost());
+  input.SetMs(132);
+  CHECK(!state.Check() && state.ActiveId() == 0);
+  input.SetMs(195);
+  CHECK(!state.Check());
+  input.SetMs(196);
+  const auto start = state.Check();
+  CHECK(start && start->postedUnixNs == 1100 * ms);
+  CHECK(start->elapsedToDetectionNs == 96 * ms && start->initialDurationNs == ms);
+  input.SetMs(210);
+  state.Acknowledge(input.message);
+  const auto end = state.Check();
+  CHECK(end && end->durationNs == 110 * ms);
+}
+
 void ThresholdUsesMonotonicCommitTime() {
   FakeInput input;
   ProbeState state(42, 7, input);
@@ -165,6 +189,7 @@ void RestartRejectsStaleMessagesAndAdvancesToken() {
 int main() {
   DelayedRecoveryKeepsBothSnapshots();
   FailedAndAcknowledgedPostsNeverCommit();
+  TimeBeforeEnqueueDoesNotCountAsPending();
   ThresholdUsesMonotonicCommitTime();
   RestartRejectsStaleMessagesAndAdvancesToken();
 }

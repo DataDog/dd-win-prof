@@ -21,17 +21,23 @@ bool ProbeState::TryPost() {
     if (_state != State::Idle) return false;
 
     ++_probe.sequence;
-    _post = _input.Now();
-    _lastCheckNs = _post.monotonicNs;
     _state = State::Pending;
   }
 
   // The UI can acknowledge before Post returns. Never hold the lock across it.
-  if (_input.Post(_probe)) return true;
+  const bool posted = _input.Post(_probe);
 
   std::lock_guard lock(_mutex);
-  _state = State::Idle;
-  return false;
+  if (_state != State::Pending) return posted;
+  if (!posted) {
+    _state = State::Idle;
+    return false;
+  }
+
+  // Time spent waiting to enqueue the message says nothing about UI responsiveness.
+  _post = _input.Now();
+  _lastCheckNs = _post.monotonicNs;
+  return true;
 }
 
 std::optional<DDUIHangEvent> ProbeState::Check() {
