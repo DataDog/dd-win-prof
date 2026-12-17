@@ -279,6 +279,11 @@ void StackSamplerLoop::CollectWallTimeSample(
 ) {
   const auto hangId = pThreadInfo->GetCurrentHangId();
   auto [isWaiting, waitReason, failure] = waitQuery;
+  // A known non-wait ends the gap even if the CPU pass skipped this thread
+  // and the stack capture below fails.
+  if (!failure && !isWaiting) {
+    pThreadInfo->ResetWait();
+  }
   if (failure || !isWaiting) {
     waitReason = WAIT_REASON_NONE;
   }
