@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.21)
+project(DetectorConsumer LANGUAGES CXX)
+
+get_filename_component(repo "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
+if(EMBED_VIA STREQUAL "FetchContent")
+    include(FetchContent)
+    FetchContent_Declare(detector SOURCE_DIR "${repo}" SOURCE_SUBDIR src/WindowsUIHangDetector)
+    FetchContent_MakeAvailable(detector)
+else()
+    add_subdirectory("${repo}/src/WindowsUIHangDetector" detector)
+endif()
+
+if(NOT TARGET WindowsUIHangDetector OR TARGET dd-win-prof OR TARGET HangContractC OR TARGET ProbeStateTests)
+    message(FATAL_ERROR "Expected the detector without the profiler or standalone tests")
+endif()

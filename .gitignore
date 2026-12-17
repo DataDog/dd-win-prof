@@ -147,6 +147,7 @@ ipch/
 sync/
 # build files
 build/
+/build-core/
 # TFS 2012 Local Workspace
 $tf/
 
