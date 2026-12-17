@@ -11,7 +11,8 @@ For a directory of .pprof files captured from a single hang kind
   * each recovered stack matches detection, including the blocking frame;
   * no sample carries obsolete view labels;
   * hang samples carry ui-hang-time > 0 and zero CPU/wall/wait values;
-  * ordinary samples carry zero ui-hang-time;
+  * ordinary samples carry zero ui-hang-time and nonnegative wait-time;
+    only samples with positive wall-time may carry positive wait-time;
   * detected precedes recovered in time;
   * in lifecycle mode, each run has a complete pair and hang IDs increase;
   * labeled ordinary samples stay inside their hang interval, carry zero
@@ -196,6 +197,14 @@ def pair_events(events, allow_final_start=False):
     return pairs, active
 
 
+def check_ordinary_wait(sample, context=""):
+    wait = sample.values["wait-time"]
+    if wait < 0:
+        raise ValidationError(f"{context}negative wait-time: {_describe(sample)}")
+    if wait > 0 and sample.values["wall-time"] <= 0:
+        raise ValidationError(f"{context}non-wall sample charges wait time: {_describe(sample)}")
+
+
 def check_labeled_sample(sample, start, end, grace_ns):
     ts = sample.timestamp_ns
     if (ts is None or ts < start.timestamp_ns - grace_ns
@@ -203,8 +212,7 @@ def check_labeled_sample(sample, start, end, grace_ns):
         raise ValidationError(f"labeled sample outside its hang interval: {_describe(sample)}")
     if sample.values["ui-hang-time"]:
         raise ValidationError(f"labeled ordinary sample charges hang time: {_describe(sample)}")
-    if sample.values["wait-time"] and sample.values["wall-time"] <= 0:
-        raise ValidationError(f"labeled non-wall sample charges wait time: {_describe(sample)}")
+    check_ordinary_wait(sample)
 
 
 def validate(
@@ -225,6 +233,7 @@ def validate(
         if marker is None:
             if sample.values["ui-hang-time"] != 0:
                 raise ValidationError(f"ordinary sample has hang duration: {_describe(sample)}")
+            check_ordinary_wait(sample)
         elif marker in ("true", "false"):
             if sample.values["ui-hang-time"] <= 0:
                 raise ValidationError(f"hang duration <= 0: {_describe(sample)}")

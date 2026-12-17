@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from validate_ui_hangs import EXPECTED_TYPES, Sample, ValidationError, _build_samples, validate
+from validate_ui_hangs import (EXPECTED_TYPES, Sample, ValidationError, _build_samples,
+                               check_labeled_sample, validate)
 from validate_restart_soak import validate_session
 
 
@@ -200,6 +201,43 @@ class ValidateUiHangsTest(unittest.TestCase):
         samples[2].values["wall-time"] = 0
         with self.assertRaisesRegex(ValidationError, "non-wall sample charges wait time"):
             self.run_episodes(samples)
+
+    def test_negative_labeled_wall_wait_cannot_reduce_a_positive_total(self):
+        samples = self.episode()
+        bad = self.episode(wait_ns=-1)[2]
+        with self.assertRaisesRegex(ValidationError, "negative wait-time"):
+            self.run_episodes(samples + [bad])
+        with self.assertRaisesRegex(ValidationError, "negative wait-time"):
+            check_labeled_sample(bad, samples[1], samples[-1], 0)
+
+    def test_invalid_unlabeled_waits_rejected_on_every_thread(self):
+        cases = (
+            (10, -1, "negative wait-time"),
+            (0, 1, "non-wall sample charges wait time"),
+            (-1, 1, "non-wall sample charges wait time"),
+        )
+        for tid, name in ((1, "UIApp_Main"), (2, "worker")):
+            for wall, wait, error in cases:
+                with self.subTest(thread=name, wall=wall, wait=wait):
+                    bad = self.episode(tid=tid)[0]
+                    bad.labels["thread_name"] = name
+                    bad.values.update({"wall-time": wall, "wait-time": wait})
+                    with self.assertRaisesRegex(ValidationError, error):
+                        self.run_episodes(self.episode() + [bad])
+                    with patch("validate_restart_soak._load_all_samples",
+                               return_value=([bad], ["fixture"])):
+                        with self.assertRaisesRegex(ValidationError, error):
+                            validate_session("unused", {"session": 1}, set())
+
+    def test_soak_rejects_negative_wall_wait_with_or_without_start(self):
+        samples = self.episode(wait_ns=-1)[:-1]
+        row = {"session": 1, "block_ns": 10_000_000}
+        for profile in (samples, [samples[2]]):
+            with self.subTest(has_start=len(profile) > 1):
+                with patch("validate_restart_soak._load_all_samples",
+                           return_value=(profile, ["fixture"])):
+                    with self.assertRaisesRegex(ValidationError, "negative wait-time"):
+                        validate_session("unused", row, set())
 
     def test_soak_missing_start_accepts_labeled_wait_but_rejects_non_wall_wait_and_hang_time(self):
         samples = [self.episode()[0], self.episode()[2]]
