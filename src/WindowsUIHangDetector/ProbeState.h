@@ -43,13 +43,16 @@ class ProbeState {
   // then try to post. Stop replaces the final check during shutdown.
   bool TryPost();
   std::optional<DDUIHangEvent> Check();
+  // The stopping caller can clear the ID even during a blocked callback.
+  // Only the watchdog drains a committed recovery via Stop().
+  void Disarm();
   std::optional<DDUIHangEvent> Stop();
 
   void Acknowledge(Probe probe);                                   // UI thread
   uint64_t ActiveId() const noexcept { return _activeId.load(); }  // sampler
 
  private:
-  enum class State { Idle, Pending, Active, Recovered, Stopped };
+  enum class State { Idle, Pending, Active, Recovered, Draining, Stopped };
 
   ProbeInput& _input;
   const uint32_t _uiThreadId;

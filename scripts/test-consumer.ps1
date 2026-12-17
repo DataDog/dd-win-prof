@@ -4,6 +4,9 @@
     nothing meant only for dd-win-prof developers leaks into it.
 
 .DESCRIPTION
+    First run the offline WindowsUIHangDetector tests and check that the C11 and
+    C++17 executables import only Windows and Visual C++ runtime libraries.
+
     Configures, builds and installs e2e-tests/consumer (C11 and C++17 executables that
     link the dd-win-prof target) with the Visual Studio generator, then verifies that:
       - GoogleTest was not downloaded
@@ -83,6 +86,26 @@ function Get-SourceTreeState {
 
 if (Test-Path $WorkDir) { Remove-Item -Recurse -Force $WorkDir }
 $stateBefore = @(Get-SourceTreeState)
+
+# Use a separate build so a profiler DLL next to the executables cannot mask
+# an accidental runtime dependency. Exercise both supported embedding paths.
+$detectorDir = Join-Path $WorkDir 'detector'
+Invoke-Checked cmake -G 'Visual Studio 17 2022' -A x64 `
+    -S (Join-Path $repoRoot 'src/WindowsUIHangDetector') -B $detectorDir `
+    -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+Invoke-Checked cmake --build $detectorDir --config $Config
+Invoke-Checked ctest --test-dir $detectorDir -C $Config --output-on-failure --no-tests=error
+foreach ($mode in 'FetchContent', 'add_subdirectory') {
+    $dir = Join-Path $detectorDir $mode
+    $linker = (Select-String -Path "$dir/CMakeCache.txt" -Pattern '^CMAKE_LINKER:FILEPATH=(.+)$').Matches[0].Groups[1].Value
+    foreach ($client in 'HangContractC', 'HangContractCpp') {
+        $imports = & $linker /dump /dependents "$dir/$Config/$client.exe"
+        if ($LASTEXITCODE -ne 0) { throw "Cannot read imports of $client" }
+        $dlls = @($imports -match '^\s+\S+\.dll\s*$' | ForEach-Object { $_.Trim() })
+        $other = @($dlls -notmatch '^(kernel32|user32|api-ms-win-.*|ucrtbased?|vcruntime\d+(_\d+)?d?|msvcp\d+(_\d+)?d?)\.dll$')
+        if (!$dlls.Count -or $other.Count) { throw "Unexpected imports of ${client}: $dlls" }
+    }
+}
 
 # FetchContent mishandles backslashes in paths it writes to generated files.
 $configureArgs = @(

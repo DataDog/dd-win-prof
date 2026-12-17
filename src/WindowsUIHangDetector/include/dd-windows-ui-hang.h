@@ -7,7 +7,6 @@
 #include <Windows.h>
 #include <stdint.h>
 
-// Internal contract only. The runtime entry points are not yet implemented.
 #define DD_UI_HANG_CALL __cdecl
 #ifdef __cplusplus
 #define DD_UI_HANG_NOEXCEPT noexcept
@@ -59,7 +58,8 @@ typedef void(DD_UI_HANG_CALL* DDUIHangCallback)(
 );
 
 // Serialize lifecycle calls. Create validates a same-process window and callback
-// without starting monitoring. On failure *detector is null if supplied.
+// and tags the window to detect handle reuse. Stop before destroying the window.
+// On failure *detector is null if supplied.
 DDUIHangResult DD_UI_HANG_CALL DDUIHangCreate(
     HWND window, DDUIHangCallback callback, void* context, DDUIHangDetector** detector
 ) DD_UI_HANG_NOEXCEPT;
@@ -68,7 +68,8 @@ DDUIHangResult DD_UI_HANG_CALL DDUIHangCreate(
 uint32_t DD_UI_HANG_CALL
 DDUIHangTargetThreadId(const DDUIHangDetector* detector) DD_UI_HANG_NOEXCEPT;
 
-// One active registration per process. A stopped detector cannot start again.
+// Use one copy of this static library per process and one active registration.
+// A failed start can be retried. A stopped detector cannot start again.
 DDUIHangResult DD_UI_HANG_CALL
 DDUIHangStart(DDUIHangDetector* detector) DD_UI_HANG_NOEXCEPT;
 
@@ -78,11 +79,12 @@ uint64_t DD_UI_HANG_CALL
 DDUIHangActiveId(const DDUIHangDetector* detector) DD_UI_HANG_NOEXCEPT;
 
 // Idempotent. Clear the live ID and wait for all callbacks to finish. Drain a
-// committed recovery, but never invent one for an unacknowledged hang.
+// committed recovery, but never invent one for an unacknowledged hang. Calling
+// from the watchdog returns DD_UI_HANG_INVALID_STATE. Retry on cleanup failure.
 DDUIHangResult DD_UI_HANG_CALL
 DDUIHangStop(DDUIHangDetector* detector) DD_UI_HANG_NOEXCEPT;
 
-// Stop before releasing the handle. The caller must exclude concurrent access.
+// Stop successfully before releasing the handle. Exclude concurrent access.
 DDUIHangResult DD_UI_HANG_CALL
 DDUIHangDestroy(DDUIHangDetector* detector) DD_UI_HANG_NOEXCEPT;
 
