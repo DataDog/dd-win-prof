@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -380,8 +381,16 @@ TEST_F(StackSamplerLoopTests, WallPassRestartsWaitBeyondCpuBudget) {
   _configuration.SetWalltimeThreadsThreshold(2);
   StackSamplerLoop loop(&_configuration, &_threadList, &cpu, &_wallTimeProvider);
 
-  std::jthread worker([this](std::stop_token stop) {
-    std::stop_callback release(stop, [this] { ::SetEvent(_releaseEvent); });
+  ScopedHandle capturesDone(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(capturesDone.IsValid());
+  std::atomic<bool> firstWaitEnded{false};
+  std::jthread worker([&](std::stop_token stop) {
+    std::stop_callback release(stop, [&] {
+      ::SetEvent(capturesDone);
+      ::SetEvent(_releaseEvent);
+    });
+    ::WaitForSingleObject(capturesDone, INFINITE);
+    firstWaitEnded = true;
     ::WaitForSingleObject(_releaseEvent, INFINITE);
   });
   const auto tid = ::GetThreadId(worker.native_handle());
@@ -400,9 +409,12 @@ TEST_F(StackSamplerLoopTests, WallPassRestartsWaitBeyondCpuBudget) {
   EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 0ns);
   ASSERT_EQ(DrainSamples(), 2u);
 
-  // Only the wall pass reaches the second worker on this iteration.
-  // After the captures resume it, wait for it to block again before the OS query.
+  // Make the worker run past both suspend/resume pairs before checking its new
+  // wait. Otherwise the OS query can still see the original wait ending.
+  ASSERT_TRUE(::SetEvent(capturesDone));
+  ASSERT_TRUE(WaitUntil([&] { return firstWaitEnded.load(); }));
   ASSERT_TRUE(WaitForThreadToBlockOnObject(handle));
+  // Only the wall pass reaches the second worker on this iteration.
   RunIteration(loop);
   std::vector<Sample> samples;
   ASSERT_EQ(_wallTimeProvider.MoveSamples(samples), 2u);
