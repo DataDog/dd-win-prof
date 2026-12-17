@@ -13,6 +13,8 @@ DWORD Runtime::Owner(HWND window) noexcept {
   return process == GetCurrentProcessId() ? thread : 0;
 }
 
+void Runtime::RemoveTag(HWND window, LPCWSTR tag) noexcept { RemovePropW(window, tag); }
+
 UINT Runtime::RegisterProbe() noexcept {
   return RegisterWindowMessageW(L"Datadog.WindowsUIHangDetector.Probe");
 }

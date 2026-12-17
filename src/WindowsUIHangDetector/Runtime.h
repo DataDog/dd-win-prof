@@ -13,6 +13,7 @@ namespace dd_ui_hang {
 struct Runtime {
   virtual ~Runtime() = default;
   virtual DWORD Owner(HWND window) noexcept;
+  virtual void RemoveTag(HWND window, LPCWSTR tag) noexcept;
   virtual UINT RegisterProbe() noexcept;
   virtual HANDLE CreateStopEvent() noexcept;
   virtual HANDLE OpenTarget(DWORD threadId) noexcept;

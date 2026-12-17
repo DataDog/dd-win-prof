@@ -43,7 +43,9 @@ enum class Fail {
   Post,
   Wait,
   Signal,
-  Remove
+  Remove,
+  WindowGone,
+  RemoveTag
 };
 
 // A real UI window and watchdog, but manually advanced ticks and removable
@@ -80,7 +82,7 @@ struct Session final : Runtime {
       CHECK(DDUIHangDestroy(d) == DD_UI_HANG_OK);
     }
     CHECK(!installed);
-    DestroyWindow(window);
+    if (window) DestroyWindow(window);
   }
 
   void Start() {
@@ -119,8 +121,7 @@ struct Session final : Runtime {
                                   : Runtime::CreateExitWait(callback, context);
   }
   wchar_t tag[64]{};
-  void ReplaceTag() {
-    // Simulate an HWND reused on the same thread by changing only its cookie.
+  void FindTag() {
     EnumPropsExW(
         window,
         [](HWND, LPWSTR key, HANDLE, ULONG_PTR context) -> int {
@@ -133,8 +134,21 @@ struct Session final : Runtime {
         },
         reinterpret_cast<LPARAM>(this)
     );
-    CHECK(tag[0] && SetPropW(window, tag, this));
+    CHECK(tag[0] && GetPropW(window, tag));
+  }
+  void ReplaceTag() {
+    // Simulate an HWND reused on the same thread by changing only its cookie.
+    FindTag();
+    CHECK(SetPropW(window, tag, this));
     CHECK(GetWindowThreadProcessId(window, nullptr) == ui);
+  }
+  void RemoveTag(HWND target, LPCWSTR key) noexcept override {
+    if (fail == Fail::RemoveTag) return;
+    if (fail == Fail::WindowGone) {
+      CHECK(DestroyWindow(target));  // after Stop checked the cookie
+      window = nullptr;
+    }
+    Runtime::RemoveTag(target, key);
   }
   HHOOK Install(DWORD tid, HOOKPROC proc) override {
     CHECK(!installed && tid == ui);
@@ -260,6 +274,55 @@ void InvalidTargetsAndRollback() {
   }
 }
 
+void StopDuringTagRemoval() {
+  Session gone;
+  gone.Start();
+  gone.fail = Fail::WindowGone;
+  CHECK(DDUIHangStop(gone.d) == DD_UI_HANG_OK);
+  CHECK(!gone.window);
+
+  Session retry;
+  retry.FindTag();
+  retry.fail = Fail::RemoveTag;
+  CHECK(DDUIHangStop(retry.d) == DD_UI_HANG_FAILED);
+  CHECK(GetPropW(retry.window, retry.tag));
+  CHECK(DDUIHangDestroy(retry.d) == DD_UI_HANG_INVALID_STATE);
+  retry.fail = Fail::None;
+  CHECK(DDUIHangStop(retry.d) == DD_UI_HANG_OK);
+  CHECK(!GetPropW(retry.window, retry.tag));
+}
+
+void StopUnusedDetector() {
+  Session unused;
+  unused.FindTag();
+  CHECK(DDUIHangStop(unused.d) == DD_UI_HANG_OK);
+  CHECK(!GetPropW(unused.window, unused.tag));
+  CHECK(DDUIHangStop(unused.d) == DD_UI_HANG_OK);
+  CHECK(DDUIHangStart(unused.d) == DD_UI_HANG_INVALID_STATE);
+  CHECK(DDUIHangDestroy(unused.d) == DD_UI_HANG_OK);
+  unused.d = nullptr;
+  CHECK(!unused.hook && !unused.posts && !unused.calls);
+}
+
+void UnusedDetectorTouchesNothing() {
+  StopUnusedDetector();
+  Session active;
+  active.Start();
+  active.Tick();
+  active.time = kThresholdNs;
+  active.Tick();
+  const auto token = DDUIHangActiveId(active.d);
+  CHECK(token);
+  StopUnusedDetector();
+  CHECK(active.installed && DDUIHangActiveId(active.d) == token);
+  Session other;
+  CHECK(DDUIHangStart(other.d) == DD_UI_HANG_BUSY);
+  active.Notify(active.msg);
+  CHECK(!DDUIHangActiveId(active.d));
+  active.Tick();
+  CHECK(active.calls == 2 && active.events[1].token == token && active.posts == 2);
+}
+
 void FilterAndRetry() {
   Session s;
   s.Start();
@@ -363,6 +426,32 @@ void TargetThreadExit(bool blockDelivery) {
   CHECK(cleared && delivery.calls == 1);
 }
 
+void RecoveryDuringDetectionResumesProbing() {
+  Session s;
+  s.blockPhase = DD_UI_HANG_DETECTED;
+  s.Start();
+  s.Tick();
+  const auto first = s.msg;
+  s.time = kThresholdNs;
+  s.tick.Set();
+  s.blocked.Wait();
+  const auto token = DDUIHangActiveId(s.d);
+  CHECK(token && s.calls == 1 && s.events[0].token == token);
+  CHECK(s.events[0].phase == DD_UI_HANG_DETECTED);
+  s.Notify(first);
+  CHECK(!DDUIHangActiveId(s.d));
+  s.resume.Set();
+  s.waiting.Wait();
+  CHECK(s.calls == 1 && s.posts == 1);
+  s.Tick();  // ordinary Check, not the shutdown drain
+  CHECK(s.calls == 2 && s.events[1].phase == DD_UI_HANG_RECOVERED);
+  CHECK(s.events[1].token == token);
+  CHECK(s.posts == 2 && s.msg.lParam != first.lParam);
+  s.Notify(s.msg);
+  s.Tick();
+  CHECK(s.posts == 3 && s.calls == 2);
+}
+
 void StopDuringDelivery(uint32_t phase, bool acknowledge) {
   Session s;
   s.blockPhase = phase;
@@ -386,6 +475,7 @@ void StopDuringDelivery(uint32_t phase, bool acknowledge) {
   CHECK(!DDUIHangActiveId(s.d) && stop.wait_for(0ms) == std::future_status::timeout);
   s.Notify(s.msg);  // after disarm, cannot manufacture a recovery
   s.resume.Set();
+  CHECK(stop.wait_for(5s) == std::future_status::ready);
   CHECK(stop.get() == DD_UI_HANG_OK);
   CHECK(s.calls == (acknowledge ? 2 : 1) && s.events[0].phase == DD_UI_HANG_DETECTED);
   if (acknowledge) {
@@ -470,13 +560,18 @@ void Teardown() {
 
 int main() {
   InvalidTargetsAndRollback();
+  StopDuringTagRemoval();
+  UnusedDetectorTouchesNothing();
   FilterAndRetry();
   WindowIdentityChanged();
   TargetThreadExit(false);
   TargetThreadExit(true);
   Teardown();
-  CommitAndHook();
-  StopDuringDelivery(DD_UI_HANG_DETECTED, true);
-  StopDuringDelivery(DD_UI_HANG_DETECTED, false);
-  StopDuringDelivery(DD_UI_HANG_RECOVERED, true);
+  RecoveryDuringDetectionResumesProbing();
+  for (int i = 0; i < 10; ++i) {
+    CommitAndHook();
+    StopDuringDelivery(DD_UI_HANG_DETECTED, true);
+    StopDuringDelivery(DD_UI_HANG_DETECTED, false);
+    StopDuringDelivery(DD_UI_HANG_RECOVERED, true);
+  }
 }

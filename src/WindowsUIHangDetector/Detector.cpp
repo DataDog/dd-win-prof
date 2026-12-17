@@ -253,9 +253,11 @@ DDUIHangResult DD_UI_HANG_CALL DDUIHangStop(DDUIHangDetector* d) noexcept try {
     d->worker.join();
   }
   if (d->hook && !d->Release()) return DD_UI_HANG_FAILED;
-  if (GetPropW(d->window, d->tag) == reinterpret_cast<HANDLE>(d->cookie) &&
-      !RemovePropW(d->window, d->tag)) {
-    return DD_UI_HANG_FAILED;
+  const auto cookie = reinterpret_cast<HANDLE>(d->cookie);
+  if (GetPropW(d->window, d->tag) == cookie) {
+    d->runtime.RemoveTag(d->window, d->tag);
+    // The UI thread may have exited between the lookup and removal.
+    if (GetPropW(d->window, d->tag) == cookie) return DD_UI_HANG_FAILED;
   }
   d->stopped = true;
   return DD_UI_HANG_OK;
