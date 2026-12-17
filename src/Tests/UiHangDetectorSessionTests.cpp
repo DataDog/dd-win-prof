@@ -372,7 +372,7 @@ TEST_F(UiHangDetectorSessionTests, ProbeCarriesSessionId) {
 TEST_F(UiHangDetectorSessionTests, AcknowledgementBeforePublicationSkipsHang) {
   SessionProviders providers;
   auto detector = StartDetector(41, providers, 0ms);
-  _pThread->SetLastWaitSampleTimestamp(50ms);
+  _pThread->ConsumeWaitDuration(50ms, 5ms);
   _runtime.SetTime(200ms);
   // The watchdog saw the probe pending, but has not committed its detection.
   _runtime.onTimestamp = [&] { _runtime.Deliver(Probe(41)); };
@@ -382,7 +382,7 @@ TEST_F(UiHangDetectorSessionTests, AcknowledgementBeforePublicationSkipsHang) {
   EXPECT_TRUE(providers.Drain().empty());
   EXPECT_EQ(_runtime.captures, 0u);
   EXPECT_EQ(_pThread->GetCurrentHangId(), 0u);
-  EXPECT_EQ(_pThread->SetLastWaitSampleTimestamp(0ns), 50ms);
+  EXPECT_EQ(_pThread->GetLastWaitSampleTimestamp(), 50ms);
   DetectHang(200ms);
   EXPECT_EQ(providers.Drain().size(), 1u);
 }
@@ -436,7 +436,7 @@ TEST_F(
   EXPECT_EQ(samples[1].GetValues()[0], 1);
 
   // Backward wall-clock jump at recovery (timestamp < _hangDetectionTimestamp).
-  _pThread->SetLastWaitSampleTimestamp(123ms);
+  _pThread->ConsumeWaitDuration(123ms, 5ms);
   DetectHang(200ms);
   _runtime.SetTime(350ms);
   _runtime.Deliver(Probe(41));
@@ -520,7 +520,7 @@ TEST_F(UiHangDetectorSessionTests, QueuedProbeOfPreviousSessionIsIgnoredAfterRes
 TEST_F(UiHangDetectorSessionTests, HangRecoveredBeforeStopEndsOnce) {
   SessionProviders providers;
   auto detector = StartDetector(41, providers, 0ms);
-  _pThread->SetLastWaitSampleTimestamp(50ms);
+  _pThread->ConsumeWaitDuration(50ms, 5ms);
   DetectHang(0ms);
   const auto id = _pThread->GetCurrentHangId();
 
@@ -588,7 +588,7 @@ TEST_F(UiHangDetectorSessionTests, FailedSecondStartRetriesStackCaptureOnRecover
 TEST_F(UiHangDetectorSessionTests, HangActiveAtStopClearsMarkerWithoutEndSample) {
   SessionProviders providers;
   auto detector = StartDetector(41, providers, 0ms);
-  _pThread->SetLastWaitSampleTimestamp(50ms);
+  _pThread->ConsumeWaitDuration(50ms, 5ms);
   DetectHang(0ms);
 
   // an acknowledgement processed while Stop removes the hook still reaches the
@@ -620,8 +620,8 @@ TEST_F(UiHangDetectorSessionTests, StartAndRecoveryAffectOnlyMonitoredThreadLive
   auto pOther = _threadList.GetThread(otherThread.Id());
   ASSERT_NE(pOther, nullptr);
   pOther->SetCurrentHangId(99);
-  pOther->SetLastWaitSampleTimestamp(77ms);
-  _pThread->SetLastWaitSampleTimestamp(55ms);
+  pOther->ConsumeWaitDuration(77ms, 5ms);
+  _pThread->ConsumeWaitDuration(55ms, 5ms);
 
   SessionProviders providers;
   auto detector = StartDetector(41, providers, 0ms);
