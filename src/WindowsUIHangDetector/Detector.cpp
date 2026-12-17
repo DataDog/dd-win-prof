@@ -2,6 +2,7 @@
 // the Apache 2 License. This product includes software developed at Datadog
 // (https://www.datadoghq.com/). Copyright 2026 Datadog, Inc.
 
+#include <condition_variable>
 #include <cwchar>
 #include <memory>
 
@@ -13,7 +14,7 @@ namespace {
 // Reserve the single slot before installing the hook, but publish only when
 // both the hook and the watchdog are running. The hook has no context argument.
 std::atomic_flag reserved = ATOMIC_FLAG_INIT;
-std::atomic<DDUIHangDetector*> active{nullptr};
+DDUIHangDetector* active = nullptr;  // protected by routing
 std::mutex routing;
 std::atomic<uintptr_t> generation{0};
 thread_local DDUIHangDetector* watchdog = nullptr;
@@ -31,8 +32,13 @@ struct DDUIHangDetector final : ProbeInput {
   UINT message = 0;
   HANDLE stop = nullptr;
   HANDLE target = nullptr;
+  PTP_WAIT exitWait = nullptr;
   HHOOK hook = nullptr;
   std::thread worker;
+  enum class Startup { Pending, Ready, Published, Failed };
+  Startup startup = Startup::Pending;
+  std::mutex startupMutex;
+  std::condition_variable changed;
   std::atomic<bool> stopping{false};
   bool stopped = false;
 
@@ -68,7 +74,7 @@ struct DDUIHangDetector final : ProbeInput {
     if (code == HC_ACTION && action == PM_REMOVE && data) {
       const auto& msg = *reinterpret_cast<const MSG*>(data);
       std::lock_guard lock(routing);
-      auto* detector = active.load();
+      auto* detector = active;
       if (detector && msg.hwnd == detector->window &&
           msg.message == detector->message &&
           GetCurrentThreadId() == detector->threadId && detector->IsTarget()) {
@@ -82,12 +88,46 @@ struct DDUIHangDetector final : ProbeInput {
     if (event) callback(&*event, context);
   }
 
+  static void CALLBACK TargetExited(
+      PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT
+  ) noexcept {
+    // Delivery may be blocked on the watchdog. Only disarm here; any committed
+    // recovery is still drained by the watchdog, never by this wait callback.
+    static_cast<DDUIHangDetector*>(context)->state.Disarm();
+  }
+
+  bool AwaitPublication() {
+    // Validate the wait without delaying Start by a tick. A failed attempt
+    // must exit without stopping the reusable probe state.
+    const bool ready = runtime.Wait(stop, 0) == WAIT_TIMEOUT;
+    std::unique_lock lock(startupMutex);
+    startup = ready ? Startup::Ready : Startup::Failed;
+    changed.notify_one();
+    changed.wait(lock, [&] { return startup != Startup::Ready; });
+    return startup == Startup::Published;
+  }
+
+  bool Publish() {
+    std::unique_lock lock(startupMutex);
+    changed.wait(lock, [&] { return startup != Startup::Pending; });
+    if (startup == Startup::Ready && IsTarget()) {
+      SetThreadpoolWait(exitWait, target, nullptr);
+      std::lock_guard route(routing);
+      active = this;
+      startup = Startup::Published;
+    } else {
+      startup = Startup::Failed;
+    }
+    changed.notify_one();
+    return startup == Startup::Published;
+  }
+
   static void Run(DDUIHangDetector* detector) noexcept {
-    watchdog = detector;
     auto& d = *detector;
+    if (!d.AwaitPublication()) return;
+    watchdog = detector;
     try {
-      while (!d.stopping && d.runtime.Wait(d.stop) == WAIT_TIMEOUT) {
-        if (active.load() != detector) continue;
+      while (!d.stopping && d.runtime.Wait(d.stop, kTickMs) == WAIT_TIMEOUT) {
         if (d.stopping || !d.IsTarget()) break;
         if (auto event = d.state.Check()) {
           d.Deliver(event);
@@ -105,6 +145,12 @@ struct DDUIHangDetector final : ProbeInput {
   }
 
   bool Release() noexcept {
+    if (exitWait) {
+      SetThreadpoolWait(exitWait, nullptr, nullptr);
+      WaitForThreadpoolWaitCallbacks(exitWait, TRUE);
+      CloseThreadpoolWait(exitWait);
+      exitWait = nullptr;
+    }
     // Windows drops thread hooks at exit. The original thread handle, unlike
     // its numeric ID, still identifies that exit even after ID reuse.
     const auto exited = [&] { return WaitForSingleObject(target, 0) == WAIT_OBJECT_0; };
@@ -113,7 +159,7 @@ struct DDUIHangDetector final : ProbeInput {
       // Wait out any hook already accessing this detector. Later notifications
       // see null or a new registration with a different generation.
       std::lock_guard lock(routing);
-      active.store(nullptr);
+      active = nullptr;
     }
     if (stop) {
       CloseHandle(stop);
@@ -178,12 +224,15 @@ DDUIHangResult DD_UI_HANG_CALL DDUIHangStart(DDUIHangDetector* d) noexcept {
     if (d->message) d->stop = d->runtime.CreateStopEvent();
     if (d->stop) d->target = d->runtime.OpenTarget(d->threadId);
     if (d->target)
+      d->exitWait = d->runtime.CreateExitWait(DDUIHangDetector::TargetExited, d);
+    if (d->exitWait)
       d->hook = d->runtime.Install(d->threadId, DDUIHangDetector::OnMessage);
     if (d->hook && d->IsTarget()) {
+      d->startup = DDUIHangDetector::Startup::Pending;
       d->worker = d->runtime.Launch(DDUIHangDetector::Run, d);
       if (d->worker.joinable()) {
-        active.store(d);
-        return DD_UI_HANG_OK;
+        if (d->Publish()) return DD_UI_HANG_OK;
+        d->worker.join();
       }
     }
   } catch (...) {

@@ -3,6 +3,7 @@
 // (https://www.datadoghq.com/). Copyright 2026 Datadog, Inc.
 
 #include <cstdio>
+#include <cwchar>
 #include <future>
 
 #include "Runtime.h"
@@ -32,10 +33,13 @@ enum class Fail {
   Register,
   Event,
   Target,
+  ExitWait,
   Hook,
   ThrowHook,
+  ReplaceTag,
   Thread,
   NoThread,
+  FirstWait,
   Post,
   Wait,
   Signal,
@@ -79,7 +83,11 @@ struct Session final : Runtime {
     DestroyWindow(window);
   }
 
-  void Start() { CHECK(DDUIHangStart(d) == DD_UI_HANG_OK); }
+  void Start() {
+    CHECK(DDUIHangStart(d) == DD_UI_HANG_OK);
+    waiting.Wait();  // first regular wait after publication
+    CHECK(posts == 0);
+  }
   void Tick() {
     tick.Set();
     waiting.Wait();
@@ -106,12 +114,35 @@ struct Session final : Runtime {
   HANDLE OpenTarget(DWORD tid) noexcept override {
     return fail == Fail::Target ? nullptr : Runtime::OpenTarget(tid);
   }
+  PTP_WAIT CreateExitWait(PTP_WAIT_CALLBACK callback, void* context) noexcept override {
+    return fail == Fail::ExitWait ? nullptr
+                                  : Runtime::CreateExitWait(callback, context);
+  }
+  wchar_t tag[64]{};
+  void ReplaceTag() {
+    // Simulate an HWND reused on the same thread by changing only its cookie.
+    EnumPropsExW(
+        window,
+        [](HWND, LPWSTR key, HANDLE, ULONG_PTR context) -> int {
+          constexpr wchar_t prefix[] = L"Datadog.WindowsUIHangDetector.";
+          if (!IS_INTRESOURCE(key) && wcsncmp(key, prefix, _countof(prefix) - 1) == 0) {
+            wcscpy_s(reinterpret_cast<Session*>(context)->tag, key);
+            return FALSE;
+          }
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM>(this)
+    );
+    CHECK(tag[0] && SetPropW(window, tag, this));
+    CHECK(GetWindowThreadProcessId(window, nullptr) == ui);
+  }
   HHOOK Install(DWORD tid, HOOKPROC proc) override {
     CHECK(!installed && tid == ui);
     if (fail == Fail::ThrowHook) throw 1;
     if (fail == Fail::Hook) return nullptr;
     installed = true;
     hook = proc;
+    if (fail == Fail::ReplaceTag) ReplaceTag();
     return reinterpret_cast<HHOOK>(this);
   }
   bool Remove(HHOOK h) noexcept override {
@@ -131,16 +162,27 @@ struct Session final : Runtime {
       exited.Set();
     });
     waiting.Wait();
-    Tick();  // the watchdog must not post before Launch returns
+    if (fail == Fail::FirstWait) {
+      tick.Set();
+      exited.Wait();  // thread is joinable but already dead before Launch returns
+    } else {
+      Tick();  // the watchdog must not post before Launch returns
+    }
     CHECK(posts == 0);
     return thread;
   }
-  DWORD Wait(HANDLE stop) noexcept override {
+  DWORD Wait(HANDLE stop, DWORD milliseconds) noexcept override {
     HANDLE handles[] = {stop, tick.handle};
     waiting.Set();
     const auto result = WaitForMultipleObjects(2, handles, FALSE, 5000);
     if (result == WAIT_OBJECT_0) return result;
     CHECK(result == WAIT_OBJECT_0 + 1);
+    if (milliseconds == 0) {
+      if (fail == Fail::FirstWait) return WAIT_FAILED;
+      waiting.Set();  // startup tick completed; publication can proceed
+      return WAIT_TIMEOUT;
+    }
+    CHECK(milliseconds == kTickMs);
     return fail == Fail::Wait ? WAIT_FAILED : WAIT_TIMEOUT;
   }
   void Signal(HANDLE stop) noexcept override {
@@ -190,10 +232,12 @@ void InvalidTargetsAndRollback() {
         Fail::Register,
         Fail::Event,
         Fail::Target,
+        Fail::ExitWait,
         Fail::Hook,
         Fail::ThrowHook,
         Fail::Thread,
-        Fail::NoThread}) {
+        Fail::NoThread,
+        Fail::FirstWait}) {
     Session s;
     CHECK(
         DDUIHangCreate(s.window, nullptr, nullptr, &d) == DD_UI_HANG_INVALID_ARGUMENT
@@ -203,6 +247,8 @@ void InvalidTargetsAndRollback() {
     CHECK(!s.installed && !s.posts && !s.calls);
     s.fail = Fail::None;
     s.Start();
+    s.Tick();
+    CHECK(s.posts == 1);
     CHECK(DDUIHangStart(s.d) == DD_UI_HANG_INVALID_STATE);
     CHECK(DDUIHangDestroy(s.d) == DD_UI_HANG_INVALID_STATE);
     Session other;
@@ -251,8 +297,40 @@ void FilterAndRetry() {
   s.Notify(s.msg);  // a late hook cannot touch freed state
 }
 
-void TargetThreadExit() {
-  Event created, quit, detected;
+void WindowIdentityChanged() {
+  for (bool duringInstall : {true, false}) {
+    Session s;
+    if (duringInstall) {
+      s.fail = Fail::ReplaceTag;
+      CHECK(DDUIHangStart(s.d) == DD_UI_HANG_FAILED);
+      CHECK(!s.installed && !s.posts && !s.calls);
+      Session other;
+      other.Start();  // rollback also released the registration slot
+    } else {
+      s.Start();
+      s.Tick();
+      s.time = kThresholdNs;
+      s.Tick();
+      CHECK(DDUIHangActiveId(s.d));
+      s.ReplaceTag();
+      s.Notify(s.msg);
+      s.tick.Set();
+      s.exited.Wait();
+      CHECK(!DDUIHangActiveId(s.d) && s.calls == 1);
+      CHECK(s.events[0].phase == DD_UI_HANG_DETECTED);
+    }
+    CHECK(DDUIHangStop(s.d) == DD_UI_HANG_OK);
+    CHECK(RemovePropW(s.window, s.tag) == &s);
+  }
+}
+
+void TargetThreadExit(bool blockDelivery) {
+  Event created, quit;
+  struct Delivery {
+    Event detected, resume;
+    int calls = 0;
+  } delivery;
+  if (!blockDelivery) delivery.resume.Set();
   HWND window = nullptr;
   std::thread ui([&] {
     window = CreateWindowW(
@@ -265,19 +343,24 @@ void TargetThreadExit() {
   DDUIHangDetector* d = nullptr;
   auto callback = [](const DDUIHangEvent* event, void* context) {
     CHECK(event->phase == DD_UI_HANG_DETECTED);
-    static_cast<Event*>(context)->Set();
+    auto& delivery = *static_cast<Delivery*>(context);
+    ++delivery.calls;
+    delivery.detected.Set();
+    CHECK(WaitForSingleObject(delivery.resume.handle, 10000) == WAIT_OBJECT_0);
   };
-  CHECK(DDUIHangCreate(window, callback, &detected, &d) == DD_UI_HANG_OK);
+  CHECK(DDUIHangCreate(window, callback, &delivery, &d) == DD_UI_HANG_OK);
   CHECK(DDUIHangStart(d) == DD_UI_HANG_OK);
-  detected.Wait();
+  delivery.detected.Wait();
   CHECK(DDUIHangActiveId(d));
   quit.Set();
   ui.join();
   const auto deadline = GetTickCount64() + 5000;
   while (DDUIHangActiveId(d) && GetTickCount64() < deadline) Sleep(1);
-  CHECK(!DDUIHangActiveId(d));
+  const bool cleared = !DDUIHangActiveId(d);
+  delivery.resume.Set();
   CHECK(DDUIHangStop(d) == DD_UI_HANG_OK);
   CHECK(DDUIHangDestroy(d) == DD_UI_HANG_OK);
+  CHECK(cleared && delivery.calls == 1);
 }
 
 void StopDuringDelivery(uint32_t phase, bool acknowledge) {
@@ -363,17 +446,24 @@ void Teardown() {
     s.Start();
     s.Tick();
     s.blockHook = true;
-    std::thread stop([&] {
+    auto stop = std::async(std::launch::async, [&] {
       s.blocked.Wait();
-      CHECK(DDUIHangStop(s.d) == DD_UI_HANG_OK);
+      return DDUIHangStop(s.d);
     });
+    bool waitedForHook = false;
     std::thread release([&] {
-      s.removed.Wait();
+      const auto result = WaitForSingleObject(s.removed.handle, 3000);
+      waitedForHook = result == WAIT_OBJECT_0 &&
+                      stop.wait_for(100ms) == std::future_status::timeout;
       s.resume.Set();
     });
     s.Notify(s.msg);
-    stop.join();
     release.join();
+    CHECK(stop.wait_for(5s) == std::future_status::ready);
+    CHECK(stop.get() == DD_UI_HANG_OK);
+    CHECK(DDUIHangDestroy(s.d) == DD_UI_HANG_OK);
+    s.d = nullptr;
+    CHECK(waitedForHook);
   }
 }
 }  // namespace
@@ -381,7 +471,9 @@ void Teardown() {
 int main() {
   InvalidTargetsAndRollback();
   FilterAndRetry();
-  TargetThreadExit();
+  WindowIdentityChanged();
+  TargetThreadExit(false);
+  TargetThreadExit(true);
   Teardown();
   CommitAndHook();
   StopDuringDelivery(DD_UI_HANG_DETECTED, true);

@@ -25,6 +25,10 @@ HANDLE Runtime::OpenTarget(DWORD threadId) noexcept {
   return OpenThread(SYNCHRONIZE, FALSE, threadId);
 }
 
+PTP_WAIT Runtime::CreateExitWait(PTP_WAIT_CALLBACK callback, void* context) noexcept {
+  return CreateThreadpoolWait(callback, context, nullptr);
+}
+
 HHOOK Runtime::Install(DWORD threadId, HOOKPROC proc) {
   return SetWindowsHookExW(WH_GETMESSAGE, proc, nullptr, threadId);
 }
@@ -39,7 +43,9 @@ std::thread Runtime::Launch(
 
 void Runtime::Signal(HANDLE stop) noexcept { SetEvent(stop); }
 
-DWORD Runtime::Wait(HANDLE stop) noexcept { return WaitForSingleObject(stop, kTickMs); }
+DWORD Runtime::Wait(HANDLE stop, DWORD milliseconds) noexcept {
+  return WaitForSingleObject(stop, milliseconds);
+}
 
 bool Runtime::Post(HWND window, UINT message, Probe probe) noexcept {
   return PostMessageW(

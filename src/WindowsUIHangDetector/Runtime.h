@@ -16,13 +16,14 @@ struct Runtime {
   virtual UINT RegisterProbe() noexcept;
   virtual HANDLE CreateStopEvent() noexcept;
   virtual HANDLE OpenTarget(DWORD threadId) noexcept;
+  virtual PTP_WAIT CreateExitWait(PTP_WAIT_CALLBACK callback, void* context) noexcept;
   virtual HHOOK Install(DWORD threadId, HOOKPROC proc);
   virtual bool Remove(HHOOK hook) noexcept;
   virtual std::thread Launch(
       void (*run)(DDUIHangDetector*), DDUIHangDetector* detector
   );
   virtual void Signal(HANDLE stop) noexcept;
-  virtual DWORD Wait(HANDLE stop) noexcept;
+  virtual DWORD Wait(HANDLE stop, DWORD milliseconds) noexcept;
   virtual bool Post(HWND window, UINT message, Probe probe) noexcept;
   virtual Timestamp Now() noexcept;
 };
