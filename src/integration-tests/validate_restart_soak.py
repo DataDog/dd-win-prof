@@ -28,7 +28,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from validate_ui_hangs import (UI_THREAD_NAME, ValidationError, _load_all_samples,
-                               check_labeled_sample, hang_key, pair_events)
+                               check_labeled_sample, check_ordinary_wait, hang_key, pair_events)
 
 
 def validate_session(pprof_dir, row, previous_ids):
@@ -52,6 +52,7 @@ def validate_session(pprof_dir, row, previous_ids):
     ids = set()
     for sample in samples:
         if "hang id" not in sample.labels and sample.label("UIHang") is None:
+            check_ordinary_wait(sample, f"session {session}: ")
             continue
         key = hang_key(sample)
         if sample.label("thread_name") != UI_THREAD_NAME or sample.timestamp_ns is None:
@@ -62,10 +63,12 @@ def validate_session(pprof_dir, row, previous_ids):
                 check_labeled_sample(sample, *episodes[key], 10_000_000)
             else:
                 # Only the last (stopped) hang can have no endpoint at all.
+                context = f"session {session}: unknown hang id {key}"
                 if (active or missing_start not in (None, key)
                         or sample.timestamp_ns < int(row["block_ns"])
-                        or sample.values["wait-time"] or sample.values["ui-hang-time"]):
-                    raise ValidationError(f"session {session}: unknown hang id {key}")
+                        or sample.values["ui-hang-time"]):
+                    raise ValidationError(context)
+                check_ordinary_wait(sample, f"{context}: ")
                 missing_start = key
         ids.add(key[1])
     if ids and previous_ids and min(ids) <= max(previous_ids):

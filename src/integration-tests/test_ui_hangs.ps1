@@ -11,7 +11,7 @@
 #   3. At least one .pprof file was written
 #   4. UIHang=true/false pairs exist with the expected reason stack and
 #      ui-hang-time durations, zero CPU/wall/wait values on hang records,
-#      and no ordinary wait sample overlaps a detected hang
+#      and labeled ordinary wall/wait (sleep/wait) or CPU (cpu) coverage
 #   5. Invalid start/monitor/stop combinations are rejected with warnings
 #   6. Each lifecycle run exports its own completed RUM session record
 # If UIApp does not exit in time, a full dump and, when cdb is installed, the
@@ -222,9 +222,8 @@ foreach ($case in $cases) {
     $psi.Arguments = ($appArgs | ForEach-Object { '"' + $_ + '"' }) -join " "
 
     # No backend upload; local debug pprof only. Small sampling period so short
-    # hangs still yield samples. CPU profiling only for the CPU kind, so that
-    # CPU sampling does not independently reset wait state for Sleep/Wait and
-    # make the no-overlap check flaky.
+    # hangs still yield samples. Sleep and Wait check labeled wall waits;
+    # the spin case also checks CPU attribution.
     $psi.EnvironmentVariables["DD_INTERNAL_PROFILING_EXPORT_ENABLED"] = "0"
     $psi.EnvironmentVariables["DD_PROFILING_WALLTIME_ENABLED"] = "1"
     $psi.EnvironmentVariables["DD_INTERNAL_PROFILING_SAMPLING_RATE"] = "$SamplingMs"

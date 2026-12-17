@@ -292,16 +292,10 @@ void UiHangDetector::Deactivate() noexcept {
     WarnNoexcept("Failed to clear the active UI hang detector.");
   }
 
-  // The watchdog is gone, so a hang still active stays without an end sample. Its
-  // marker must not keep suppressing wait samples, and the next wait sample must not
-  // count the hang duration.
+  // The watchdog is gone, so a hang still active stays without an end sample. Clear
+  // its live hang ID so it does not linger on the UI thread.
   if (_state == WatchdogState::Hang) {
     _state = WatchdogState::None;
-    try {
-      _pThreadInfo->SetLastWaitSampleTimestamp(_runtime.GetHighPrecisionTimestamp());
-    } catch (...) {
-      WarnNoexcept("Failed to reset the wait timestamp of the UI thread.");
-    }
     ClearHang();
   }
 
@@ -405,10 +399,9 @@ void UiHangDetector::ProcessMessage(const MSG& message) {
       (message.wParam == static_cast<WPARAM>(_sessionId))) {
     auto now = _runtime.GetHighPrecisionTimestamp();
     _processedProbeTimestamp.store(now);
-    // The endpoint is timestamped here. Stop labeling and restart wait accounting
-    // at acknowledgement, not one watchdog tick later when the sample is emitted.
+    // The endpoint is timestamped here. Stop labeling at acknowledgement, not one
+    // watchdog tick later when the sample is emitted.
     if (_pThreadInfo->IsHangDetected()) {
-      _pThreadInfo->SetLastWaitSampleTimestamp(now);
       _pThreadInfo->SetCurrentHangId(0);
     }
     _isProcessed.store(true);
