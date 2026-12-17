@@ -96,9 +96,16 @@ void ProbeState::Acknowledge(Probe probe) {
   _state = State::Recovered;
 }
 
+void ProbeState::Disarm() {
+  std::lock_guard lock(_mutex);
+  _activeId.store(0);
+  _state = (_state == State::Recovered || _state == State::Draining) ? State::Draining
+                                                                     : State::Stopped;
+}
+
 std::optional<DDUIHangEvent> ProbeState::Stop() {
   std::lock_guard lock(_mutex);
-  const bool recovered = _state == State::Recovered;
+  const bool recovered = _state == State::Recovered || _state == State::Draining;
   _state = State::Stopped;
   _activeId.store(0);
   if (recovered) return _event;

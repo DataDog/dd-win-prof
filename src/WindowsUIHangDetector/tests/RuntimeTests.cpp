@@ -1,0 +1,390 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under
+// the Apache 2 License. This product includes software developed at Datadog
+// (https://www.datadoghq.com/). Copyright 2026 Datadog, Inc.
+
+#include <cstdio>
+#include <future>
+
+#include "Runtime.h"
+
+namespace {
+using namespace dd_ui_hang;
+using namespace std::chrono_literals;
+
+#define CHECK(condition)                                                   \
+  do {                                                                     \
+    if (!(condition)) {                                                    \
+      std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); \
+      ExitProcess(1);                                                      \
+    }                                                                      \
+  } while (false)
+
+struct Event {
+  HANDLE handle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  ~Event() { CloseHandle(handle); }
+  void Set() { CHECK(SetEvent(handle)); }
+  void Wait() { CHECK(WaitForSingleObject(handle, 5000) == WAIT_OBJECT_0); }
+};
+
+enum class Fail {
+  None,
+  Owner,
+  Register,
+  Event,
+  Target,
+  Hook,
+  ThrowHook,
+  Thread,
+  NoThread,
+  Post,
+  Wait,
+  Signal,
+  Remove
+};
+
+// A real UI window and watchdog, but manually advanced ticks and removable
+// messages. Each completed tick hands control back at the next wait.
+struct Session final : Runtime {
+  HWND window = CreateWindowW(
+      L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr
+  );
+  DWORD ui = GetCurrentThreadId();
+  DDUIHangDetector* d = nullptr;
+  HOOKPROC hook = nullptr;
+  bool installed = false;
+  Fail fail = Fail::None;
+  MSG msg{};
+  int posts = 0;
+  uint64_t time = 0;
+  Event tick, waiting, signaled, exited, removed;
+  Event blocked, resume;
+  bool blockPost = false;
+  bool blockHook = false;
+  bool blockCommit = false;
+  uint32_t blockPhase = 0;
+  DDUIHangEvent events[2]{};
+  int calls = 0;
+
+  Session() {
+    CHECK(Create(window, Callback, this, &d, *this) == DD_UI_HANG_OK);
+    CHECK(DDUIHangTargetThreadId(d) == ui);
+  }
+
+  ~Session() {
+    if (d) {
+      CHECK(DDUIHangStop(d) == DD_UI_HANG_OK);
+      CHECK(DDUIHangDestroy(d) == DD_UI_HANG_OK);
+    }
+    CHECK(!installed);
+    DestroyWindow(window);
+  }
+
+  void Start() { CHECK(DDUIHangStart(d) == DD_UI_HANG_OK); }
+  void Tick() {
+    tick.Set();
+    waiting.Wait();
+  }
+  void Park() {
+    blocked.Set();
+    resume.Wait();
+  }
+  void Notify(MSG message, WPARAM action = PM_REMOVE) {
+    hook(HC_ACTION, action, reinterpret_cast<LPARAM>(&message));
+  }
+
+  DWORD Owner(HWND target) noexcept override {
+    if (GetCurrentThreadId() == ui) {
+      if (blockHook) Park();
+      if (blockCommit) resume.Set();  // let the watchdog commit as the hook enters
+    }
+    return fail == Fail::Owner ? ui + 1 : Runtime::Owner(target);
+  }
+  UINT RegisterProbe() noexcept override { return fail == Fail::Register ? 0 : 0xcafe; }
+  HANDLE CreateStopEvent() noexcept override {
+    return fail == Fail::Event ? nullptr : Runtime::CreateStopEvent();
+  }
+  HANDLE OpenTarget(DWORD tid) noexcept override {
+    return fail == Fail::Target ? nullptr : Runtime::OpenTarget(tid);
+  }
+  HHOOK Install(DWORD tid, HOOKPROC proc) override {
+    CHECK(!installed && tid == ui);
+    if (fail == Fail::ThrowHook) throw 1;
+    if (fail == Fail::Hook) return nullptr;
+    installed = true;
+    hook = proc;
+    return reinterpret_cast<HHOOK>(this);
+  }
+  bool Remove(HHOOK h) noexcept override {
+    CHECK(installed && h == reinterpret_cast<HHOOK>(this));
+    if (fail == Fail::Remove) return false;
+    installed = false;
+    removed.Set();
+    return true;
+  }
+  std::thread Launch(
+      void (*run)(DDUIHangDetector*), DDUIHangDetector* detector
+  ) override {
+    if (fail == Fail::Thread) throw 1;
+    if (fail == Fail::NoThread) return {};
+    std::thread thread([=] {
+      run(detector);
+      exited.Set();
+    });
+    waiting.Wait();
+    Tick();  // the watchdog must not post before Launch returns
+    CHECK(posts == 0);
+    return thread;
+  }
+  DWORD Wait(HANDLE stop) noexcept override {
+    HANDLE handles[] = {stop, tick.handle};
+    waiting.Set();
+    const auto result = WaitForMultipleObjects(2, handles, FALSE, 5000);
+    if (result == WAIT_OBJECT_0) return result;
+    CHECK(result == WAIT_OBJECT_0 + 1);
+    return fail == Fail::Wait ? WAIT_FAILED : WAIT_TIMEOUT;
+  }
+  void Signal(HANDLE stop) noexcept override {
+    signaled.Set();
+    if (fail == Fail::Signal)
+      tick.Set();
+    else
+      Runtime::Signal(stop);
+  }
+  Timestamp Now() noexcept override {
+    if (blockCommit && GetCurrentThreadId() != ui) Park();
+    return {time, time + 1};
+  }
+  bool Post(HWND target, UINT message, Probe probe) noexcept override {
+    CHECK(target == window && message == 0xcafe);
+    msg = {window, message, probe.generation, static_cast<LPARAM>(probe.sequence)};
+    ++posts;
+    if (blockPost) Park();
+    return fail != Fail::Post;
+  }
+  static void DD_UI_HANG_CALL Callback(const DDUIHangEvent* event, void* context) {
+    auto& s = *static_cast<Session*>(context);
+    CHECK(s.calls < 2 && event->uiThreadId == s.ui && GetCurrentThreadId() != s.ui);
+    CHECK(DDUIHangStop(s.d) == DD_UI_HANG_INVALID_STATE);
+    s.events[s.calls++] = *event;
+    if (s.blockPhase == event->phase) s.Park();
+    CHECK(s.events[s.calls - 1].phase == event->phase);
+  }
+};
+
+void InvalidTargetsAndRollback() {
+  DDUIHangDetector* d = nullptr;
+  CHECK(
+      DDUIHangCreate(nullptr, Session::Callback, nullptr, &d) ==
+      DD_UI_HANG_INVALID_ARGUMENT
+  );
+  CHECK(
+      DDUIHangCreate(GetDesktopWindow(), Session::Callback, nullptr, &d) ==
+      DD_UI_HANG_INVALID_ARGUMENT
+  );
+  CHECK(!d && !DDUIHangActiveId(d) && !DDUIHangTargetThreadId(d));
+  CHECK(DDUIHangStart(d) == DD_UI_HANG_INVALID_ARGUMENT);
+  CHECK(DDUIHangStop(d) == DD_UI_HANG_INVALID_ARGUMENT);
+  CHECK(DDUIHangDestroy(d) == DD_UI_HANG_INVALID_ARGUMENT);
+  for (auto fail :
+       {Fail::Owner,
+        Fail::Register,
+        Fail::Event,
+        Fail::Target,
+        Fail::Hook,
+        Fail::ThrowHook,
+        Fail::Thread,
+        Fail::NoThread}) {
+    Session s;
+    CHECK(
+        DDUIHangCreate(s.window, nullptr, nullptr, &d) == DD_UI_HANG_INVALID_ARGUMENT
+    );
+    s.fail = fail;
+    CHECK(DDUIHangStart(s.d) != DD_UI_HANG_OK);
+    CHECK(!s.installed && !s.posts && !s.calls);
+    s.fail = Fail::None;
+    s.Start();
+    CHECK(DDUIHangStart(s.d) == DD_UI_HANG_INVALID_STATE);
+    CHECK(DDUIHangDestroy(s.d) == DD_UI_HANG_INVALID_STATE);
+    Session other;
+    CHECK(DDUIHangStart(other.d) == DD_UI_HANG_BUSY);
+    CHECK(DDUIHangStop(s.d) == DD_UI_HANG_OK);
+    CHECK(DDUIHangStop(s.d) == DD_UI_HANG_OK);
+    CHECK(DDUIHangStart(s.d) == DD_UI_HANG_INVALID_STATE);
+    other.Start();
+  }
+}
+
+void FilterAndRetry() {
+  Session s;
+  s.Start();
+  s.fail = Fail::Post;
+  s.Tick();
+  s.fail = Fail::None;
+  s.time = kThresholdNs;
+  s.Tick();
+  CHECK(!s.calls && s.posts == 2);
+  MSG wrong = s.msg;
+  wrong.hwnd = GetDesktopWindow();
+  s.Notify(wrong);
+  wrong = s.msg;
+  ++wrong.message;
+  s.Notify(wrong);
+  wrong = s.msg;
+  ++wrong.wParam;
+  s.Notify(wrong);
+  s.Notify(s.msg, PM_NOREMOVE);
+  s.time += kThresholdNs;
+  s.Tick();
+  CHECK(s.posts == 2 && s.calls == 1 && DDUIHangActiveId(s.d) != 0);
+  s.fail = Fail::Owner;
+  s.tick.Set();
+  s.exited.Wait();
+  CHECK(!DDUIHangActiveId(s.d) && s.calls == 1);
+  s.Notify(s.msg);
+  s.fail = Fail::Remove;
+  CHECK(DDUIHangStop(s.d) == DD_UI_HANG_FAILED);
+  CHECK(DDUIHangDestroy(s.d) == DD_UI_HANG_INVALID_STATE);
+  s.fail = Fail::None;
+  CHECK(DDUIHangStop(s.d) == DD_UI_HANG_OK);
+  CHECK(DDUIHangDestroy(s.d) == DD_UI_HANG_OK);
+  s.d = nullptr;
+  s.Notify(s.msg);  // a late hook cannot touch freed state
+}
+
+void TargetThreadExit() {
+  Event created, quit, detected;
+  HWND window = nullptr;
+  std::thread ui([&] {
+    window = CreateWindowW(
+        L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr
+    );
+    created.Set();
+    quit.Wait();  // unexpected thread exit also destroys its window
+  });
+  created.Wait();
+  DDUIHangDetector* d = nullptr;
+  auto callback = [](const DDUIHangEvent* event, void* context) {
+    CHECK(event->phase == DD_UI_HANG_DETECTED);
+    static_cast<Event*>(context)->Set();
+  };
+  CHECK(DDUIHangCreate(window, callback, &detected, &d) == DD_UI_HANG_OK);
+  CHECK(DDUIHangStart(d) == DD_UI_HANG_OK);
+  detected.Wait();
+  CHECK(DDUIHangActiveId(d));
+  quit.Set();
+  ui.join();
+  const auto deadline = GetTickCount64() + 5000;
+  while (DDUIHangActiveId(d) && GetTickCount64() < deadline) Sleep(1);
+  CHECK(!DDUIHangActiveId(d));
+  CHECK(DDUIHangStop(d) == DD_UI_HANG_OK);
+  CHECK(DDUIHangDestroy(d) == DD_UI_HANG_OK);
+}
+
+void StopDuringDelivery(uint32_t phase, bool acknowledge) {
+  Session s;
+  s.blockPhase = phase;
+  s.Start();
+  s.Tick();
+  s.time = kThresholdNs;
+  if (phase == DD_UI_HANG_DETECTED) {
+    s.tick.Set();
+    s.blocked.Wait();
+    CHECK(DDUIHangActiveId(s.d) == s.events[0].token && s.events[0].token);
+    if (acknowledge) s.Notify(s.msg);
+  } else {
+    s.Tick();
+    s.Notify(s.msg);
+    s.tick.Set();
+    s.blocked.Wait();
+  }
+  if (acknowledge) CHECK(!DDUIHangActiveId(s.d));
+  auto stop = std::async(std::launch::async, [&] { return DDUIHangStop(s.d); });
+  s.signaled.Wait();
+  CHECK(!DDUIHangActiveId(s.d) && stop.wait_for(0ms) == std::future_status::timeout);
+  s.Notify(s.msg);  // after disarm, cannot manufacture a recovery
+  s.resume.Set();
+  CHECK(stop.get() == DD_UI_HANG_OK);
+  CHECK(s.calls == (acknowledge ? 2 : 1) && s.events[0].phase == DD_UI_HANG_DETECTED);
+  if (acknowledge) {
+    CHECK(s.events[1].phase == DD_UI_HANG_RECOVERED);
+    CHECK(s.events[1].token == s.events[0].token);
+  }
+}
+
+void CommitAndHook() {
+  Session s;
+  s.Start();
+  s.Tick();
+  s.time = kThresholdNs;
+  s.Notify(s.msg);  // UI wins before commit
+  s.Tick();
+  CHECK(!s.calls && s.posts == 2);
+  s.time += kThresholdNs;
+  s.blockCommit = true;
+  s.tick.Set();
+  s.blocked.Wait();  // watchdog now owns the transition lock
+  CHECK(!DDUIHangActiveId(s.d));
+  s.Notify(s.msg);
+  CHECK(!DDUIHangActiveId(s.d));
+  CHECK(DDUIHangStop(s.d) == DD_UI_HANG_OK);
+  CHECK(
+      s.calls == 2 && s.events[0].phase == DD_UI_HANG_DETECTED &&
+      s.events[1].phase == DD_UI_HANG_RECOVERED
+  );
+}
+
+void Teardown() {
+  for (auto failure : {Fail::Wait, Fail::Signal}) {
+    Session s;
+    s.Start();
+    s.Tick();
+    s.fail = failure;
+    if (failure == Fail::Wait) {
+      s.tick.Set();
+      s.exited.Wait();
+    }
+    CHECK(DDUIHangStop(s.d) == DD_UI_HANG_OK);
+    CHECK(!s.installed && s.posts == 1);
+  }
+  {
+    Session s;
+    s.Start();
+    s.blockPost = true;
+    s.tick.Set();
+    s.blocked.Wait();
+    auto stop = std::async(std::launch::async, [&] { return DDUIHangStop(s.d); });
+    s.signaled.Wait();
+    s.Notify(s.msg);  // join cannot hold routing
+    s.resume.Set();
+    CHECK(stop.get() == DD_UI_HANG_OK);
+  }
+  {
+    Session s;
+    s.Start();
+    s.Tick();
+    s.blockHook = true;
+    std::thread stop([&] {
+      s.blocked.Wait();
+      CHECK(DDUIHangStop(s.d) == DD_UI_HANG_OK);
+    });
+    std::thread release([&] {
+      s.removed.Wait();
+      s.resume.Set();
+    });
+    s.Notify(s.msg);
+    stop.join();
+    release.join();
+  }
+}
+}  // namespace
+
+int main() {
+  InvalidTargetsAndRollback();
+  FilterAndRetry();
+  TargetThreadExit();
+  Teardown();
+  CommitAndHook();
+  StopDuringDelivery(DD_UI_HANG_DETECTED, true);
+  StopDuringDelivery(DD_UI_HANG_DETECTED, false);
+  StopDuringDelivery(DD_UI_HANG_RECOVERED, true);
+}

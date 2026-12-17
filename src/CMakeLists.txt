@@ -43,6 +43,7 @@ if(DD_WIN_PROF_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
 endif()
 
+add_subdirectory(WindowsUIHangDetector EXCLUDE_FROM_ALL)
 add_subdirectory(dd-win-prof)
 
 if(DD_WIN_PROF_BUILD_RUNNER)
