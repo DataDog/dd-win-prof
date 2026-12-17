@@ -12,8 +12,10 @@
 #include <thread>
 
 #include "../dd-win-prof/CpuTimeProvider.h"
+#include "../dd-win-prof/EnvironmentVariables.h"
 #include "../dd-win-prof/OsSpecificApi.h"
 #include "../dd-win-prof/StackSamplerLoop.h"
+#include "LocalHttpServer.h"
 #include "pch.h"
 
 using namespace std::chrono_literals;
@@ -119,6 +121,14 @@ class StackSamplerLoopTests : public ::testing::Test {
     return std::make_unique<StackSamplerLoop>(
         &_configuration, &_threadList, nullptr, &_wallTimeProvider
     );
+  }
+
+  static Configuration ConfigWithoutWallTime(bool cpuEnabled) {
+    ScopedEnvironment cpu(
+        EnvironmentVariables::CpuProfilingEnabled, cpuEnabled ? "1" : "0"
+    );
+    ScopedEnvironment wall(EnvironmentVariables::WallTimeProfilingEnabled, "0");
+    return Configuration();
   }
 
   static bool IsRunning(StackSamplerLoop& loop) {
@@ -322,6 +332,29 @@ TEST_F(StackSamplerLoopTests, OnlyKnownNonWaitBreaksWallOnlyWaitContinuity) {
   replay(std::nullopt, 20ms);
 }
 
+TEST_F(StackSamplerLoopTests, CpuRunningAloneBreaksWallWaitContinuity) {
+  CpuTimeProvider cpu(_registry);
+  Sample::SetValuesCount(_registry.GetValueTypes().size());
+  _configuration.SetCpuWallTimeSamplingPeriod(10ms);
+  StackSamplerLoop loop(&_configuration, &_threadList, &cpu, &_wallTimeProvider);
+  auto thread = _threadList.GetThread(_sampledThreadId);
+  ASSERT_NE(thread, nullptr);
+  ASSERT_TRUE(WaitForThreadToBlockOnObject(thread->GetOsThreadHandle()));
+
+  CollectWall(loop, thread, 10ms, 10ms, {true, kUserRequestWaitReason, false});
+  ASSERT_EQ(thread->GetLastWaitSampleTimestamp(), 10ms);
+  // Running breaks the wait even without a CPU delta or an intervening wall query.
+  EXPECT_FALSE(CollectCpu(loop, thread, {true, thread->GetCpuConsumption(), false}));
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 0ns);
+  CollectWall(loop, thread, 30ms, 20ms, {true, kUserRequestWaitReason, false});
+
+  std::vector<Sample> samples;
+  ASSERT_EQ(_wallTimeProvider.MoveSamples(samples), 2u);
+  const auto waitOffset = _wallTimeProvider.GetValueOffsets()[1];
+  EXPECT_EQ(samples[0].GetValues()[waitOffset], std::chrono::nanoseconds(10ms).count());
+  EXPECT_EQ(samples[1].GetValues()[waitOffset], std::chrono::nanoseconds(10ms).count());
+}
+
 TEST_F(StackSamplerLoopTests, KnownNonWaitEndsWaitEvenWhenStackCaptureFails) {
   auto loop = CreateLoop(10ms);
   auto thread = std::make_shared<ThreadInfo>(1, nullptr);  // cannot capture a stack
@@ -378,6 +411,77 @@ TEST_F(StackSamplerLoopTests, WallPassRestartsWaitBeyondCpuBudget) {
   EXPECT_EQ(
       samples.back().GetValues()[waitOffset], std::chrono::nanoseconds(10ms).count()
   );
+}
+
+TEST_F(StackSamplerLoopTests, CpuOnlyDoesNotRecordWaits) {
+  auto config = ConfigWithoutWallTime(true);
+  ASSERT_TRUE(config.IsCpuProfilingEnabled());
+  ASSERT_FALSE(config.IsWallTimeProfilingEnabled());
+  CpuTimeProvider cpu(_registry);
+  Sample::SetValuesCount(_registry.GetValueTypes().size());
+  StackSamplerLoop loop(&config, &_threadList, &cpu, &_wallTimeProvider);
+  auto thread = _threadList.GetThread(_sampledThreadId);
+  ASSERT_NE(thread, nullptr);
+  ASSERT_TRUE(WaitForThreadToBlockOnObject(thread->GetOsThreadHandle()));
+
+  RunIteration(loop);
+  EXPECT_EQ(DrainSamples(), 0u);
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 0ns);
+
+  // Exercise a positive CPU sample as well as the parked worker's iteration.
+  ASSERT_TRUE(
+      CollectCpu(loop, thread, {true, thread->GetCpuConsumption() + 1ms, false})
+  );
+  std::vector<Sample> samples;
+  ASSERT_EQ(cpu.MoveSamples(samples), 1u);
+  EXPECT_EQ(samples[0].GetValues()[_wallTimeProvider.GetValueOffsets()[1]], 0);
+  EXPECT_EQ(DrainSamples(), 0u);
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 0ns);
+}
+
+TEST_F(StackSamplerLoopTests, DisabledProvidersDoNotRecordWaits) {
+  auto config = ConfigWithoutWallTime(false);
+  ASSERT_FALSE(config.IsCpuProfilingEnabled());
+  ASSERT_FALSE(config.IsWallTimeProfilingEnabled());
+  CpuTimeProvider cpu(_registry);
+  Sample::SetValuesCount(_registry.GetValueTypes().size());
+  StackSamplerLoop loop(&config, &_threadList, &cpu, &_wallTimeProvider);
+  auto thread = _threadList.GetThread(_sampledThreadId);
+  ASSERT_NE(thread, nullptr);
+  ASSERT_TRUE(WaitForThreadToBlockOnObject(thread->GetOsThreadHandle()));
+
+  ASSERT_TRUE(loop.Start());
+  ASSERT_FALSE(IsRunning(loop));
+  RunIteration(loop);
+  std::vector<Sample> samples;
+  EXPECT_EQ(cpu.MoveSamples(samples), 0u);
+  EXPECT_EQ(DrainSamples(), 0u);
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 0ns);
+}
+
+TEST_F(StackSamplerLoopTests, RestartClearsWaitBeforeCpuOnlyIteration) {
+  CpuTimeProvider cpu(_registry);
+  Sample::SetValuesCount(_registry.GetValueTypes().size());
+  auto thread = _threadList.GetThread(_sampledThreadId);
+  ASSERT_NE(thread, nullptr);
+  ASSERT_TRUE(WaitForThreadToBlockOnObject(thread->GetOsThreadHandle()));
+  {
+    StackSamplerLoop loop(&_configuration, &_threadList, &cpu, &_wallTimeProvider);
+    CollectWall(loop, thread, 10ms, 10ms, {true, kUserRequestWaitReason, false});
+    ASSERT_EQ(DrainSamples(), 1u);
+    ASSERT_EQ(thread->GetLastWaitSampleTimestamp(), 10ms);
+  }
+
+  _threadList.ResetProfilingState();
+  ASSERT_EQ(thread->GetLastWaitSampleTimestamp(), 0ns);
+  auto config = ConfigWithoutWallTime(true);
+  ASSERT_TRUE(config.IsCpuProfilingEnabled());
+  ASSERT_FALSE(config.IsWallTimeProfilingEnabled());
+  StackSamplerLoop restarted(&config, &_threadList, &cpu, &_wallTimeProvider);
+  ASSERT_TRUE(WaitForThreadToBlockOnObject(thread->GetOsThreadHandle()));
+  RunIteration(restarted);
+  EXPECT_EQ(DrainSamples(), 0u);
+  EXPECT_EQ(thread->GetLastWaitSampleTimestamp(), 0ns);
 }
 
 TEST_F(StackSamplerLoopTests, RunningEndsWaitWithoutCpuDeltaOrCapturedStack) {
