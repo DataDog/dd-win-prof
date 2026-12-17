@@ -368,6 +368,8 @@ TEST_F(StackSamplerLoopTests, WallPassRestartsWaitBeyondCpuBudget) {
   ASSERT_EQ(DrainSamples(), 2u);
 
   // Only the wall pass reaches the second worker on this iteration.
+  // After the captures resume it, wait for it to block again before the OS query.
+  ASSERT_TRUE(WaitForThreadToBlockOnObject(handle));
   RunIteration(loop);
   std::vector<Sample> samples;
   ASSERT_EQ(_wallTimeProvider.MoveSamples(samples), 2u);
